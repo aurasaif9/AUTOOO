@@ -1,4 +1,7 @@
 import logging
+import os
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 
@@ -44,10 +47,42 @@ def build_application(token: str) -> Application:
     return app
 
 
+class _Health(BaseHTTPRequestHandler):
+    """Tiny page so hosts that need an open port (Render Web Service) see the bot as live."""
+
+    def _reply(self, body: bool):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+        if body:
+            self.wfile.write(b"TRADER SAIF BOT is running")
+
+    def do_GET(self):
+        self._reply(True)
+
+    def do_HEAD(self):
+        self._reply(False)
+
+    def log_message(self, *args):
+        pass
+
+
+def start_health_server(port=None):
+    """Open the port named by PORT (set by Render); does nothing when PORT is not set."""
+    port = port if port is not None else os.getenv("PORT", "").strip()
+    if port == "":
+        return None
+    server = ThreadingHTTPServer(("0.0.0.0", int(port)), _Health)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    log.info("Health page listening on port %s", server.server_address[1])
+    return server
+
+
 def main():
     if not settings.token:
         raise SystemExit("BOT_TOKEN is missing. Copy .env.example to .env and add your Telegram bot token.")
     log.info("TRADER SAIF BOT is starting")
+    start_health_server()
     build_application(settings.token).run_polling(allowed_updates=["message", "callback_query"])
 
 

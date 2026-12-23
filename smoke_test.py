@@ -422,3 +422,17 @@ async def _flow_tests():
 
 asyncio.run(_flow_tests())
 print("Button flow tests passed.")
+
+
+# --- health page for hosts that need an open port (Render Web Service)
+import urllib.request
+from trader_saif import app as _app
+os.environ.pop("PORT", None)
+assert _app.start_health_server() is None
+_srv = _app.start_health_server(0)
+_resp = urllib.request.urlopen(f"http://127.0.0.1:{_srv.server_address[1]}/", timeout=5)
+assert _resp.status == 200 and b"running" in _resp.read()
+_head = urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{_srv.server_address[1]}/", method="HEAD"), timeout=5)
+assert _head.status == 200
+_srv.shutdown()
+print("Health page tests passed.")

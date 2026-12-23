@@ -129,3 +129,12 @@ MODE লাইন: OTC Only → `OTC MARKET`, Real → `REAL MARKET`, Mixed → 
 ## Live Session — Send Partial
 
 MTG বাছাইয়ের পরে বট জিজ্ঞেস করে: প্রতি ১০ মিনিট / ২০ মিনিট / ৩০ মিনিট / ১ ঘণ্টা / বন্ধ। ওই সময়ের সব সিগন্যালের রেজাল্ট (WIN, MTG WIN, LOSS, accuracy) এক মেসেজে চ্যানেলে যায়।
+
+
+## Render e chalano
+
+- Build Command: `pip install -r requirements.txt`
+- Start Command: `python bot.py`
+- Environment e `BOT_TOKEN` dao. `.env` file GitHub e upload koro na.
+- Render nijei `PORT` dey; bot oi port e ekta chhoto page khole, tai Web Service "Live" hoy.
+- Free plan e bot ghumiye na porar jonno service er link ta UptimeRobot e 5 minute por por ping korao.

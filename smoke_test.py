@@ -7,6 +7,7 @@ _tmp = tempfile.mkdtemp(prefix="saif_smoke_")
 os.environ["TS_DB_PATH"] = os.path.join(_tmp, "smoke.db")
 
 import bot  # noqa: F401,E402
+from trader_saif import store  # noqa: E402
 from trader_saif import app, chart, checker, config, handlers, history, keyboards, market_data, markets, signals  # noqa: E402
 
 # --- markets
@@ -75,7 +76,7 @@ future = signals.format_future_signals("2026-12-21", "mixed", [("USDBDT_otc", "1
 import re  # noqa: E402
 plain = lambda t: re.sub(r"<[^>]+>", "", t)  # what a user sees / copies in Telegram
 assert "M1 USDBDT-OTC  13:55 BUY\nM1 EURUSD  13:58 SELL" in plain(future)
-assert config.settings.signal_channel in future and "OTC/REAL MARKET" in future and "TOTAL SIGNALS : 2" in future
+assert "CHANNEL" not in future and "OTC/REAL MARKET" in future and "TOTAL SIGNALS : 2" in future
 pred = signals.format_prediction("@channel", "EURUSD", "real", res, "21:57", 2)
 settled = signals.settle([L, W], 2)
 result = signals.format_result("@channel", "EURUSD", "CALL", "21:57", 2, settled)
@@ -88,7 +89,7 @@ for text in (future, pred, result, handlers.welcome_text("Saif"), handlers.CHANN
     assert text.count("<b>") == text.count("</b>")
     assert not re.sub(r"<blockquote>.*?</blockquote>|<b>.*?</b>", "", text, flags=re.S).strip(" \n👑💎⚡️📡🔮🔍🚀👇")
 welcome = handlers.welcome_text("Saif")
-assert config.settings.signal_channel in welcome and "𝐒𝐀𝐈𝐅" in welcome and len(welcome) < 4096
+assert "SUPPORT : @TRADER_SAIF" in welcome and "CHANNEL :" not in welcome and "𝐒𝐀𝐈𝐅" in welcome and len(welcome) < 4096
 
 # --- duplicate guard
 assert history.claim_event("sig:-100:202612212157") is True
@@ -121,13 +122,21 @@ for path, name in (
 
 # --- telegram wiring (no network)
 application = app.build_application("123456:TEST-TOKEN-FOR-SMOKE-TEST")
-assert len(application.handlers[0]) == 7
+assert len(application.handlers[0]) == 10
 for kb in (keyboards.start_keyboard(), keyboards.market_mode_keyboard("lm"), keyboards.mtg_keyboard("lg"), keyboards.partial_keyboard("lp"), keyboards.stop_keyboard()):
     assert all(len(b.callback_data.encode()) <= 64 for row in kb.inline_keyboard for b in row if b.callback_data)
     # coloured inline buttons (Bot API "style")
     assert all(b.to_dict().get("style") in ("primary", "success", "danger") for row in kb.inline_keyboard for b in row)
 start_kb = keyboards.start_keyboard().inline_keyboard
 assert start_kb[0][0].to_dict()["style"] == "success" and start_kb[-1][0].url == "https://t.me/TRADER_SAIF"
+_norm = lambda t: __import__("unicodedata").normalize("NFKC", t)
+assert "SUPPORT" in _norm(start_kb[-1][0].text) and "JOIN" not in _norm(" ".join(b.text for r in start_kb for b in r))
+assert [b.callback_data for b in start_kb[2]] == ["go:plans", "go:me"]
+assert keyboards.start_keyboard(True).inline_keyboard[-1][0].callback_data == "go:admin"
+assert keyboards.market_mode_keyboard("fm").inline_keyboard[3][0].callback_data == "fm:custom"
+_pk = keyboards.pairs_keyboard("lq", ["EURUSD"]).inline_keyboard
+assert sum(len(r) for r in _pk[:-2]) == 29 and _pk[-2][0].callback_data == "lq:done"
+assert sum(b.text.startswith("✅ ") for r in _pk[:-2] for b in r) == 1
 assert keyboards.stop_keyboard().inline_keyboard[0][0].to_dict()["style"] == "danger"
 labels = " ".join(b.text for kb in (keyboards.start_keyboard(),) for row in kb.inline_keyboard for b in row).upper()
 assert "MAIN MENU" not in labels and "HISTORY" not in labels and "CHANNEL SETUP" not in labels
@@ -140,7 +149,7 @@ for _sec, _send, _entry in ((0, (30, 30), (22, 31)), (20, (30, 30), (22, 31)), (
     _scan, _s, _e = signals.next_signal_times(_d.replace(second=_sec), 30, 12)
     assert (_s.minute, _s.second) == _send and (_e.hour, _e.minute) == _entry, (_sec, _s, _e)
     assert (_e - _s).total_seconds() == 30 and (_s - _scan).total_seconds() == 12
-assert "📢 CHANNEL : @channel" in pred and "PROVIDED BY TRADER SAIF BOT" in pred and "📢 CHANNEL : @channel" in result
+assert "CHANNEL" not in pred and "PROVIDED BY TRADER SAIF BOT" in pred and "CHANNEL" not in result
 print("Timing tests passed.")
 
 # --- live partial: all results of the period in one message, MTG WIN counts as a win
@@ -150,8 +159,8 @@ _rows = [{"pair": "EURUSD", "time": "21:57", "direction": "CALL", "status": "WIN
          {"pair": "EURJPY", "time": "22:09", "direction": "CALL", "status": "WIN", "label": "WIN"}]
 assert signals.partial_counts(_rows) == {"total": 4, "win": 2, "mtg_win": 1, "loss": 1, "accuracy": 75}
 _partial = signals.format_partial("@channel", 30, "21:50", "22:20", _rows, 2)
-assert "EVERY 30 MIN" in _partial and "USDBDT-OTC  22:01 SELL  •  MTG 1 WIN" in _partial and "ACCURACY : 75%" in _partial
-assert "📢 CHANNEL : @channel" in _partial and "PARTIAL : EVERY 1 HOUR" in handlers.session_started_text("@c", "otc", 1, 60)
+assert "EVERY 30 MIN" in _partial and "USDBDT-OTC  22:01 SELL ✅¹" in plain(_partial) and "EURUSD  21:57 BUY ✅\n" in plain(_partial) and "ACCURACY : 75%" in _partial
+assert "CHANNEL" not in _partial and "PARTIAL : EVERY 1 HOUR" in handlers.session_started_text("@c", "otc", 1, 60)
 assert len(signals.format_partial("@channel", 60, "21:00", "22:00", _rows * 15, 2)) < 4096
 
 # --- future engine: strict back-test, payout >= 80, only inside the given time, never every minute
@@ -334,8 +343,19 @@ assert checker.evaluate_checker_signal(dict(_sig, time="22:04", prediction="PUT"
                                        datetime(2026, 12, 21, 22, 5, 30, tzinfo=tz), 1)["status"] == "PENDING"
 _msgs = handlers.checker_messages([_chk(_sig, 2), _chk(dict(_sig, time="22:02"), 2), _chk(dict(_sig, prediction="PUT", time="22:02"), 0)], 2)
 _txt = plain(_msgs[0])
-assert "22:00 BUY ✅ MTG 2 WIN" in _txt and "MODE : MTG 2" in _txt and "MTG WIN : 1" in _txt and "ACCURACY : 67%" in _txt
-assert "MTG WIN" not in plain(handlers.checker_messages([_chk(_sig, 0)], 0)[0])
+# result lines: emoji only (✅ win, ✅¹ / ✅² MTG win, ❌ loss, ⏳ pending) - no WIN / LOSS words, no channel line
+assert "22:00 BUY ✅²\n" in _txt and "22:02 BUY ✅\n" in _txt and "22:02 SELL ❌\n" in _txt
+assert "MODE : MTG 2" in _txt and "ACCURACY : 67%" in _txt and "CHANNEL" not in _txt
+assert " WIN" not in _txt and "LOSS" not in _txt
+assert "22:01 BUY ✅¹" in plain(handlers.checker_messages([_chk(dict(_sig, time="22:01"), 1)], 1, "TODAY (2026-12-21)")[0])
+_pend = checker.evaluate_checker_signal(dict(_sig, time="22:04", prediction="PUT"), _rows,
+                                        datetime(2026, 12, 21, 22, 5, 30, tzinfo=tz), 1)
+assert "22:04 SELL ⏳" in plain(handlers.checker_messages([_pend], 1)[0])
+# TODAY / YESTERDAY: the chosen date is the one that is checked
+_two = [{"time": datetime(2026, 12, 20, 22, 0, tzinfo=tz), "colour": "green"},
+        {"time": datetime(2026, 12, 21, 22, 0, tzinfo=tz), "colour": "red"}]
+_day = lambda d: checker.evaluate_checker_signal(_sig, _two, _now, 0, day=d)["status"]
+assert _day(_now.date()) == "LOSS" and _day(_now.date() - timedelta(days=1)) == "WIN"
 print("MTG future + live + checker tests passed.")
 
 # --- full button flow with a fake Telegram: verify -> menu, future (time -> market -> MTG), checker (MTG -> list)
@@ -350,6 +370,9 @@ class _Query:
 
     async def edit_message_text(self, text, **kw):
         self.edits.append((text, kw.get("reply_markup")))
+
+    async def edit_message_reply_markup(self, reply_markup=None, **kw):
+        self.markups = getattr(self, "markups", []) + [reply_markup]
 
 
 class _Msg:
@@ -397,17 +420,37 @@ async def _flow_tests():
     assert [r[0].callback_data for r in u.callback_query.edits[-1][1].inline_keyboard[:3]] == ["fg:0", "fg:1", "fg:2"]
     seen = []
 
-    async def fake_generate(context, chat_id, start_hm, end_hm, mode, mtg=0):
-        seen.append((start_hm, end_hm, mode, mtg))
+    async def fake_generate(context, chat_id, start_hm, end_hm, mode, mtg=0, pairs=None, uid=None):
+        seen.append((start_hm, end_hm, mode, mtg) + ((tuple(pairs),) if pairs else ()))
 
     real_generate, handlers.generate_future_list = handlers.generate_future_list, fake_generate
     await handlers.callback_router(press("fg:2"), ctx)
     handlers.generate_future_list = real_generate
     assert seen == [("10:00", "12:30", "otc", 2)] and handlers._state(ctx, 9) == {}
+    # future with SELECT PAIRS: tick two pairs, untick one, DONE -> MTG -> only that pair is used
+    await handlers.callback_router(press("go:future"), ctx)
+    await handlers.text_router(say("10:00"), ctx)
+    await handlers.text_router(say("12:30"), ctx)
+    u = press("fm:custom")
+    await handlers.callback_router(u, ctx)
+    assert u.callback_query.edits[-1][1].inline_keyboard[-2][0].callback_data == "fq:done"
+    _i = markets.PAIRS.index("EURUSD"), markets.PAIRS.index("USDBDT_otc")
+    for d in (f"fq:{_i[0]}", f"fq:{_i[1]}", f"fq:{_i[0]}"):
+        await handlers.callback_router(press(d), ctx)
+    u = press("fq:done")
+    await handlers.callback_router(u, ctx)
+    assert "USDBDT-OTC" in u.callback_query.edits[-1][0] and "EURUSD" not in u.callback_query.edits[-1][0]
+    handlers.generate_future_list = fake_generate
+    await handlers.callback_router(press("fg:1"), ctx)
+    handlers.generate_future_list = real_generate
+    assert seen[-1] == ("10:00", "12:30", "custom", 1, ("USDBDT_otc",))
     # checker: MTG mode first, then the list is settled with that mode
     await handlers.callback_router(press("go:checker"), ctx)
     await handlers.callback_router(press("cg:1"), ctx)
-    assert handlers._state(ctx, 9) == {"flow": "checker", "mtg": 1}
+    assert handlers._state(ctx, 9) == {"flow": "checker_day", "mtg": 1}
+    u = press("cd:0")
+    await handlers.callback_router(u, ctx)
+    assert handlers._state(ctx, 9) == {"flow": "checker", "mtg": 1, "day": 0} and "DATE : TODAY" in u.callback_query.edits[-1][0]
     _n = datetime.now(tz).replace(second=0, microsecond=0)
 
     class _Client:
@@ -418,7 +461,62 @@ async def _flow_tests():
     u = say(f"M1 EURUSD  {(_n - timedelta(minutes=10)).strftime('%H:%M')} BUY")
     await handlers.text_router(u, ctx)
     out = plain(u.message.replies[-1][0])
-    assert "BUY ✅ MTG 1 WIN" in out and "MODE : MTG 1" in out and "ACCURACY : 100%" in out
+    assert "BUY ✅¹\n" in out and "MODE : MTG 1" in out and "ACCURACY : 100%" in out and "DATE : TODAY" in out
+    assert store.used(9, "checks") == 1
+
+    # --- plans: free 10 live / 7 future, Starter 15$, Plus 30$, Infinity 60$
+    plans = {p["key"]: p for p in store.list_plans()}
+    assert (plans["free"]["live"], plans["free"]["future"]) == (10, 7)
+    assert [plans[k]["price"] for k in ("starter", "plus", "infinity")] == [15, 30, 60]
+    assert store.remaining(9, "future") == 7 and store.remaining(9, "live") == 10
+    store.add_usage(9, "future", 7)
+    assert store.remaining(9, "future") == 0
+    n_sent = len(bot.sent)
+    await handlers.callback_router(press("go:future"), ctx)          # limit used up -> blocked, plans offered
+    assert "DAILY LIMIT REACHED" in bot.sent[-1][1] and len(bot.sent) == n_sent + 1 and handlers._state(ctx, 9) == {}
+    # buy: no gateway yet -> told to contact support
+    u = press("pl:buy:plus")
+    await handlers.callback_router(u, ctx)
+    assert "NO PAYMENT METHOD" in u.callback_query.edits[-1][0]
+    # admin (uid 77) adds a gateway and changes the free plan
+    object.__setattr__(config.settings, "admin_ids", frozenset({77}))
+    apress = lambda data: SimpleNamespace(callback_query=_Query(data, 77))
+    asay = lambda text: SimpleNamespace(message=_Msg(text, 77), effective_user=SimpleNamespace(id=77, first_name="Admin"),
+                                        effective_chat=SimpleNamespace(id=77))
+    u = press("ad:plans")                                              # a normal user cannot open admin screens
+    await handlers.callback_router(u, ctx)
+    assert not u.callback_query.edits
+    await handlers.callback_router(apress("ad:gwadd"), ctx)
+    await handlers.text_router(asay("bKash | 01700000000 | Send Money"), ctx)
+    gw = store.list_gateways()[0]
+    assert (gw["name"], gw["number"], gw["info"]) == ("bKash", "01700000000", "Send Money")
+    await handlers.callback_router(apress("ad:set:free:checks"), ctx)
+    await handlers.text_router(asay("3"), ctx)
+    assert store.get_plan("free")["checks"] == 3 and store.remaining(9, "checks") == 2
+    assert store.remaining(77, "live") is None                         # admins have no limit
+    # user buys PLUS: gateway -> number shown -> TRX ID -> order goes to the admin
+    u = press("pl:buy:plus")
+    await handlers.callback_router(u, ctx)
+    assert u.callback_query.edits[-1][1].inline_keyboard[0][0].callback_data == f"pl:gw:plus:{gw['id']}"
+    u = press(f"pl:gw:plus:{gw['id']}")
+    await handlers.callback_router(u, ctx)
+    assert "01700000000" in u.callback_query.edits[-1][0] and "30$" in u.callback_query.edits[-1][0]
+    u = say("TRX123ABC")
+    await handlers.text_router(u, ctx)
+    order = store.pending_orders()[0]
+    assert order["trx"] == "TRX123ABC" and order["plan"] == "plus" and order["amount"] == 30
+    assert bot.sent[-1][0] == 77 and "TRX123ABC" in bot.sent[-1][1]
+    assert store.user_plan(9)[0]["key"] == "free"                      # not active before approval
+    u = press(f"od:ok:{order['id']}")                                  # a normal user cannot approve
+    await handlers.callback_router(u, ctx)
+    assert store.user_plan(9)[0]["key"] == "free"
+    await handlers.callback_router(apress(f"od:ok:{order['id']}"), ctx)
+    plan, until = store.user_plan(9)
+    assert plan["key"] == "plus" and until > datetime.now(tz) + timedelta(days=29)
+    assert bot.sent[-1][0] == 9 and "PLAN ACTIVATED" in _ascii(bot.sent[-1][1])
+    assert store.decide_order(order["id"], True) is None               # an order is decided only once
+    assert store.remaining(9, "future") == plans["plus"]["future"] - 7
+    assert store.create_order(9, "starter", gw, "trx123abc") is None   # the same TRX ID cannot be reused
 
 asyncio.run(_flow_tests())
 print("Button flow tests passed.")

@@ -3,6 +3,23 @@
 Python Telegram bot (`python-telegram-bot` v22) — Live Session, Future Signal Generator, Checker.
 Main Menu, Signal History এবং Channel Setup এই বটে নেই।
 
+## v8 e notun
+
+- **Checker:** MTG mode er por **TODAY / YESTERDAY** bachte hoy, oi date er result check hoy. Result line e sudhu emoji:
+  `✅` win, `✅¹` MTG 1 e win, `✅²` MTG 2 e win, `❌` loss, `⏳` pending. WIN / LOSS lekha nai.
+- Signal, result, partial, future list r checker theke `CHANNEL : ...` line bad.
+- Menu te JOIN CHANNEL er jaygay **SUPPORT** button (`SUPPORT_USERNAME`, default `@TRADER_SAIF`).
+- **SELECT PAIRS:** Live Session r Future Signal e OTC / Real / Mixed er sathe 4th option — nijer pochonder pair tick kore DONE.
+- **Plans:** Free (10 live signal, 7 future signal, 5 check / din), Starter 15$, Plus 30$, Infinity 60$.
+  `/plans` e user sob plan dekhe, `/myplan` e ajker baki limit dekhe. Limit rat 00:00 (UTC+6) e reset hoy.
+- **Payment:** user plan bache → payment method bache → number e taka pathay → **TRX ID** dey → order admin er kache jay →
+  admin **APPROVE** dile plan active hoy (REJECT dile hoy na). Ek TRX ID duibar use kora jay na.
+- **Admin Panel (`/admin`):** plan er dam / din / live, future, check limit set (U = unlimited), payment gateway add / delete
+  (`NAME | NUMBER | NOTE`), pending order approve / reject, user list, kaw ke plan deya (`USER_ID PLAN DAYS`).
+- **Future Signal:** notun filter — slot er sob theke notun 20% candle eo jodi chance er niche jay, sei signal bad.
+- `.env` e **`ADMIN_IDS`** e nijer Telegram user ID dite hobe (na dile keu admin na, order approve hobe na).
+  Age `ADMIN_IDS` dile sudhu tarai bot chalate parto — ekhon sobai chalate pare, plan limit er vitore.
+
 ## চালানোর নিয়ম
 
 ```bash
@@ -55,6 +72,9 @@ MTG মোডে মিলিয়ে দেখা হয়; যেখান�
 | `/future` | Future Signal Generator |
 | `/checker` | পেস্ট করা সিগন্যাল চেক |
 | `/stop` | চলমান Live Session বন্ধ |
+| `/plans` | সব প্ল্যান + কেনা |
+| `/myplan` | নিজের প্ল্যান ও আজকের বাকি লিমিট |
+| `/admin` | Admin Panel (শুধু ADMIN_IDS) |
 
 ## Start Live Session Wizard (এই ক্রমে)
 
@@ -87,7 +107,6 @@ back-test চালায়; যেগুলো পাস করে শুধ�
 
 ```text
 ⚡️ 𝐓𝐑𝐀𝐃𝐄𝐑 𝐒𝐀𝐈𝐅 𝐅𝐔𝐓𝐔𝐑𝐄 𝐒𝐈𝐆𝐍𝐀𝐋 ⚡️
-▎📢 CHANNEL : @TRADER_SAIF
 ▎🗓️ DATE : YYYY-MM-DD (UTC+6)
 ▎🫯 MODE : OTC/REAL MARKET
 ▎⌛️ TIMEFRAME : M1
@@ -106,12 +125,11 @@ MODE লাইন: OTC Only → `OTC MARKET`, Real → `REAL MARKET`, Mixed → 
 - বটের **সব মেসেজ Bold** এবং মূল লেখা **Block Quote** বারের ভেতরে থাকে (Welcome, Wizard, Live Signal, Result, Future Signal, Checker, Error)।
 - Inline বাটনগুলো Telegram-এর নতুন **রঙিন বাটন** (Bot API `style`): সবুজ = `success`, নীল = `primary`, লাল = `danger`।
   রঙ দেখতে Telegram অ্যাপ আপডেট থাকতে হবে; পুরোনো অ্যাপে বাটন সাধারণ রঙে দেখাবে, কাজ একই থাকবে।
-- `.env`-এ `SIGNAL_CHANNEL=@আপনার_চ্যানেল` দিলে সেই নাম Welcome মেসেজ, **JOIN SIGNAL CHANNEL** বাটন,
-  Future Signal লিস্ট ও Checker রিপোর্টে দেখায় (ডিফল্ট `@TRADER_SAIF`)।
+- `.env`-এ `SUPPORT_USERNAME=@আপনার_আইডি` দিলে সেই নাম Welcome মেসেজ ও **SUPPORT** বাটনে দেখায় (ডিফল্ট `@TRADER_SAIF`)।
 
 ## সেটিংস (.env)
 
-`BOT_TOKEN`, `SIGNAL_CHANNEL`, `ADMIN_IDS` (ঐচ্ছিক, কমা দিয়ে ইউজার আইডি — দিলে শুধু তারাই বট চালাতে পারবে),
+`BOT_TOKEN`, `SUPPORT_USERNAME`, `ADMIN_IDS` (কমা দিয়ে অ্যাডমিনের ইউজার আইডি — Admin Panel এর জন্য),
 `MIN_CONFIDENCE`, `MIN_PAYOUT`, `SCAN_SECOND`, `RESULT_DELAY_SECONDS`, `FUTURE_GAP_MINUTES` — `.env.example` দেখুন।
 
 ## সতর্কতা

@@ -10,16 +10,19 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import ContextTypes
 
+from . import account, store
 from .chart import make_prediction_chart, make_result_chart
 from .checker import evaluate_checker_signal, parse_signals
 from .config import settings
 from .future import pick_future_signals, required_rate
 from .history import claim_event
-from .keyboards import join_keyboard, market_mode_keyboard, mtg_keyboard, partial_keyboard, start_keyboard, stop_keyboard
+from .keyboards import (day_keyboard, join_keyboard, market_mode_keyboard, mtg_keyboard, pairs_keyboard, partial_keyboard,
+                        start_keyboard, stop_keyboard)
 from .market_data import MarketDataError, find_candle, has_later_candle, minute_floor, now_local
-from .markets import display_pair, pairs_for_mode
+from .markets import PAIRS, display_pair, pairs_for_mode
 from .signals import (BRAND_FOOTER, MODE_LABELS, MTG_LABELS, PARTIAL_LABELS, analyze, backtest, bold_serif, candle_outcome, card, chance_rate,
-                      format_future_signals, format_partial, format_prediction, format_result, next_signal_times, normalize_channel, note, settle)
+                      format_future_signals, format_partial, format_prediction, format_result, next_signal_times, normalize_channel, note,
+                      result_icon, settle)
 
 log = logging.getLogger(__name__)
 HTML = ParseMode.HTML
@@ -36,10 +39,11 @@ def welcome_text(first_name: str = "") -> str:
             "🚀 LIVE SESSION — AUTO SIGNAL + RESULT IN YOUR CHANNEL",
             "🔮 FUTURE SIGNAL — BACK-TESTED LIST FOR NON MTG / MTG 1 / MTG 2",
             "🔍 CHECKER — NON MTG / MTG 1 / MTG 2 CHECK OF ANY SIGNAL LIST",
+            "💎 PLANS — /plans   •   👤 MY PLAN — /myplan",
             "🛑 STOP SESSION — /stop",
         ),
         note(
-            f"📢 SIGNAL CHANNEL : {html.escape(settings.signal_channel)}",
+            f"🆘 SUPPORT : {html.escape(settings.support)}",
             "⌛️ TIMEFRAME : M1   •   🕒 TIME : UTC+6",
         ),
         f"👇 <b>{bold_serif('CHOOSE AN OPTION BELOW')}</b> 👇",
@@ -89,6 +93,12 @@ def join_text(missing: list[int] | None = None, problem: bool = False) -> str:
     return card("JOIN REQUIRED", *blocks, left="🔐", right="🔐")
 
 
+CHECKER_DAY_PROMPT = card(
+    "SIGNAL CHECKER",
+    ["🗓 WHICH DAY IS THE LIST FROM ? 👇", "📅 TODAY  •  🗓 YESTERDAY"],
+    left="🔍", right="🔍",
+)
+PAIRS_PROMPT = note("🎯 TAP THE PAIRS YOU WANT (ONE OR MORE)", "✅ THEN TAP DONE 👇")
 MARKET_PROMPT = note("🌐 SELECT MARKET MODE 👇")
 MTG_PROMPT = note("🫯 SELECT MTG MODE 👇")
 PARTIAL_PROMPT = note("📋 SEND PARTIAL (ALL RESULTS IN ONE MESSAGE) 👇")
@@ -118,7 +128,16 @@ def _sessions(app) -> dict:
 
 
 def _allowed(uid) -> bool:
-    return not settings.admin_ids or uid in settings.admin_ids
+    """Everyone may use the bot; ADMIN_IDS only decides who sees the admin panel."""
+    return True
+
+
+def _pairs_line(pairs) -> str:
+    return "🎯 PAIRS : " + ", ".join(display_pair(p) for p in pairs)
+
+
+def _touch(user):
+    store.touch_user(user.id, getattr(user, "first_name", "") or "", getattr(user, "username", "") or "")
 
 
 async def _sleep_until(dt: datetime):
@@ -184,10 +203,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not _allowed(update.effective_user.id):
         return
     _state(context, update.effective_user.id).clear()
+    _touch(update.effective_user)
     if not await _gate(context, update.effective_user.id, update.effective_chat.id):
         return
     await update.message.reply_text(welcome_text(update.effective_user.first_name), parse_mode=HTML,
-                                    reply_markup=start_keyboard())
+                                    reply_markup=start_keyboard(store.is_admin(update.effective_user.id)))
 
 
 async def _begin(kind: str, context, uid: int, chat_id: int):
@@ -195,6 +215,11 @@ async def _begin(kind: str, context, uid: int, chat_id: int):
         return
     state = _state(context, uid)
     state.clear()
+    if kind in ("plans", "me", "admin"):
+        return await account.show(kind, context, uid, chat_id)
+    quota = {"live": "live", "future": "future"}.get(kind, "checks")
+    if store.remaining(uid, quota) == 0:
+        return await account.send_limit(context.bot, chat_id, uid, quota)
     if kind == "live":
         state["flow"] = "live_channel"
         await context.bot.send_message(chat_id, CHANNEL_PROMPT, parse_mode=HTML)
@@ -219,6 +244,24 @@ async def future_command(update, context):
 async def checker_command(update, context):
     if update.message and _allowed(update.effective_user.id):
         await _begin("checker", context, update.effective_user.id, update.effective_chat.id)
+
+
+async def plans_command(update, context):
+    if update.message:
+        _touch(update.effective_user)
+        await _begin("plans", context, update.effective_user.id, update.effective_chat.id)
+
+
+async def myplan_command(update, context):
+    if update.message:
+        _touch(update.effective_user)
+        await _begin("me", context, update.effective_user.id, update.effective_chat.id)
+
+
+async def admin_command(update, context):
+    if update.message:
+        _touch(update.effective_user)
+        await _begin("admin", context, update.effective_user.id, update.effective_chat.id)
 
 
 async def stop_command(update, context):
@@ -272,6 +315,10 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await _gate(context, uid, msg.chat.id):
         return
 
+    _touch(update.effective_user)
+    if await account.handle_text(msg, context, state, text, uid):
+        return
+
     if flow == "live_channel":
         target = normalize_channel(text)
         if target is None:
@@ -300,9 +347,9 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             + "\n" + MARKET_PROMPT, parse_mode=HTML, reply_markup=market_mode_keyboard("fm"))
 
     if flow == "checker":
-        mtg = state.get("mtg", 0)
+        mtg, day = state.get("mtg", 0), state.get("day", 0)
         state.clear()
-        return await run_checker(update, context, text, mtg)
+        return await run_checker(update, context, text, mtg, day)
 
     await msg.reply_text(note("👉 SEND /start TO BEGIN"), parse_mode=HTML)
 
@@ -323,7 +370,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.answer("✅ VERIFIED")
             state.clear()
             return await q.edit_message_text(welcome_text(q.from_user.first_name), parse_mode=HTML,
-                                             reply_markup=start_keyboard())
+                                             reply_markup=start_keyboard(store.is_admin(uid)))
         await q.answer("⚠️ JOIN CHECK FAILED — THE BOT MUST BE AN ADMIN OF THE CHANNELS" if problem else
                        "❌ JOIN " + " & ".join(f"CHANNEL {i}" for i in missing) + " FIRST, THEN TAP VERIFY",
                        show_alert=True)
@@ -341,12 +388,50 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         state.clear()
         return await q.edit_message_text(note("✖️ CANCELLED", "👉 SEND /start TO BEGIN AGAIN"), parse_mode=HTML)
 
+    if data == "go:menu":
+        state.clear()
+        return await context.bot.send_message(chat_id, welcome_text(q.from_user.first_name), parse_mode=HTML,
+                                              reply_markup=start_keyboard(store.is_admin(uid)))
+
     if data.startswith("go:"):
         return await _begin(data[3:], context, uid, chat_id)
+
+    if await account.handle_callback(q, context, state, data, uid):
+        return
+
+    # SELECT PAIRS: the user ticks his own pairs (live session = lq, future signal = fq)
+    if data.startswith(("lq:", "fq:")):
+        kind = "live" if data[0] == "l" else "future"
+        if state.get("flow") != f"{kind}_pairs":
+            return await q.edit_message_text(note("⌛ THIS STEP EXPIRED", f"👉 SEND /{kind} TO START AGAIN"), parse_mode=HTML)
+        chosen = state.setdefault("pairs", [])
+        arg = data[3:]
+        if arg != "done":
+            if arg.isdigit() and int(arg) < len(PAIRS):
+                pair = PAIRS[int(arg)]
+                chosen.remove(pair) if pair in chosen else chosen.append(pair)
+                try:
+                    await q.edit_message_reply_markup(reply_markup=pairs_keyboard(data[:2], chosen))
+                except BadRequest:
+                    pass
+            return
+        if not chosen:
+            return await context.bot.send_message(chat_id, note("❌ SELECT AT LEAST ONE PAIR FIRST"), parse_mode=HTML)
+        state["pairs"] = chosen = pairs_for_mode("custom", chosen)
+        state.update(flow=f"{kind}_mtg", mode="custom")
+        done = ([f"✅ CHANNEL : {html.escape(state['channel'])}"] if kind == "live" else
+                [f"✅ START TIME : <code>{state['future_start']}</code>", f"✅ END TIME : <code>{state['future_end']}</code>"])
+        return await q.edit_message_text(note(*done, _pairs_line(chosen)) + "\n" + MTG_PROMPT, parse_mode=HTML,
+                                         reply_markup=mtg_keyboard("lg" if kind == "live" else "fg"))
 
     if data.startswith("lm:"):
         if state.get("flow") != "live_market":
             return await q.edit_message_text(note("⌛ THIS STEP EXPIRED", "👉 SEND /live TO START AGAIN"), parse_mode=HTML)
+        if data[3:] == "custom":
+            state.update(flow="live_pairs", pairs=[])
+            return await q.edit_message_text(PAIRS_PROMPT, parse_mode=HTML, reply_markup=pairs_keyboard("lq"))
+        if data[3:] not in MODE_LABELS:
+            return
         state.update(flow="live_mtg", mode=data[3:])
         return await q.edit_message_text(
             note(f"✅ CHANNEL : {html.escape(state['channel'])}", f"✅ MARKET : {MODE_LABELS[state['mode']]}")
@@ -369,13 +454,17 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return await q.edit_message_text(note("⌛ THIS STEP EXPIRED", "👉 SEND /live TO START AGAIN"), parse_mode=HTML)
         partial = int(data[3:])
         target, channel, mode, mtg = state["chat_id"], state["channel"], state["mode"], state["mtg"]
+        pairs = state.get("pairs") if mode == "custom" else None
         state.clear()
+        if store.remaining(uid, "live") == 0:
+            await q.edit_message_text(note("⛔ LIVE SESSION NOT STARTED"), parse_mode=HTML)
+            return await account.send_limit(context.bot, chat_id, uid, "live")
         for other_uid, s in _sessions(context.application).items():
             if other_uid != uid and s["chat_id"] == target and not s["task"].done():
                 return await q.edit_message_text(note("⚠️ A LIVE SESSION IS ALREADY RUNNING IN THAT CHANNEL"),
                                                     parse_mode=HTML)
         stop_session(context.application, uid)
-        task = context.application.create_task(live_session_loop(context.application, uid, target, channel, mode, mtg, partial))
+        task = context.application.create_task(live_session_loop(context.application, uid, target, channel, mode, mtg, partial, pairs))
         _sessions(context.application)[uid] = {"task": task, "chat_id": target}
         return await q.edit_message_text(session_started_text(channel, mode, mtg, partial), parse_mode=HTML,
                                          reply_markup=stop_keyboard())
@@ -384,6 +473,9 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if state.get("flow") != "future_market":
             return await q.edit_message_text(note("⌛ THIS STEP EXPIRED", "👉 SEND /future TO START AGAIN"),
                                              parse_mode=HTML)
+        if data[3:] == "custom":
+            state.update(flow="future_pairs", pairs=[])
+            return await q.edit_message_text(PAIRS_PROMPT, parse_mode=HTML, reply_markup=pairs_keyboard("fq"))
         if data[3:] not in MODE_LABELS:
             return
         state.update(flow="future_mtg", mode=data[3:])
@@ -397,20 +489,32 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return await q.edit_message_text(note("⌛ THIS STEP EXPIRED", "👉 SEND /future TO START AGAIN"),
                                              parse_mode=HTML)
         mtg, mode, start_hm, end_hm = int(data[3:]), state["mode"], state["future_start"], state["future_end"]
+        pairs = state.get("pairs") if mode == "custom" else None
         state.clear()
         await q.edit_message_text(
             note(f"🔬 DEEP BACK-TEST STARTED ({settings.future_candle_count} CANDLES PER MARKET)",
                  f"🫯 MODE : {MTG_LABELS[mtg]}",
                  "⏳ THIS CAN TAKE A FEW MINUTES — PLEASE WAIT"), parse_mode=HTML)
-        return await generate_future_list(context, chat_id, start_hm, end_hm, mode, mtg)
+        return await generate_future_list(context, chat_id, start_hm, end_hm, mode, mtg, pairs, uid)
 
     if data.startswith("cg:"):
         if state.get("flow") != "checker_mtg" or data[3:] not in ("0", "1", "2"):
             return await q.edit_message_text(note("⌛ THIS STEP EXPIRED", "👉 SEND /checker TO START AGAIN"),
                                              parse_mode=HTML)
-        state.update(flow="checker", mtg=int(data[3:]))
-        return await q.edit_message_text(note(f"✅ MODE : {MTG_LABELS[state['mtg']]}") + "\n" + CHECKER_PROMPT,
-                                         parse_mode=HTML)
+        state.update(flow="checker_day", mtg=int(data[3:]))
+        return await q.edit_message_text(note(f"✅ MODE : {MTG_LABELS[state['mtg']]}") + "\n" + CHECKER_DAY_PROMPT,
+                                         parse_mode=HTML, reply_markup=day_keyboard("cd"))
+
+    if data.startswith("cd:"):
+        if state.get("flow") != "checker_day" or data[3:] not in ("0", "1"):
+            return await q.edit_message_text(note("⌛ THIS STEP EXPIRED", "👉 SEND /checker TO START AGAIN"),
+                                             parse_mode=HTML)
+        state.update(flow="checker", day=int(data[3:]))
+        day = now_local().date() - timedelta(days=state["day"])
+        return await q.edit_message_text(
+            note(f"✅ MODE : {MTG_LABELS[state['mtg']]}",
+                 f"✅ DATE : {'YESTERDAY' if state['day'] else 'TODAY'} ({day:%Y-%m-%d})") + "\n" + CHECKER_PROMPT,
+            parse_mode=HTML)
 
     if data == "session:stop":
         stopped = stop_session(context.application, uid)
@@ -511,7 +615,7 @@ async def _notify(bot, uid, text):
         pass
 
 
-async def run_cycle(app, uid, chat_id, channel, mode, mtg, results: list | None = None) -> bool:
+async def run_cycle(app, uid, chat_id, channel, mode, mtg, results: list | None = None, pairs=None) -> bool:
     """One prediction + its result. Returns False when nothing was sent."""
     bot = app.bot
     client = app.bot_data["market_client"]
@@ -519,7 +623,7 @@ async def run_cycle(app, uid, chat_id, channel, mode, mtg, results: list | None 
     # scan a few seconds early, then send the signal exactly 30s before the entry minute (UTC+6)
     scan_at, send_at, entry = next_signal_times(now_local())
     await _sleep_until(scan_at)
-    best = await scan_best_pair(client, pairs_for_mode(mode), mtg)
+    best = await scan_best_pair(client, pairs_for_mode(mode, pairs), mtg)
     if not best:
         return False
     pair, candles, res = best
@@ -559,14 +663,23 @@ async def run_cycle(app, uid, chat_id, channel, mode, mtg, results: list | None 
     return True
 
 
-async def live_session_loop(app, uid, chat_id, channel, mode, mtg, partial=0):
+async def live_session_loop(app, uid, chat_id, channel, mode, mtg, partial=0, pairs=None):
     results: list[dict] = []  # results since the last partial
     period_start = now_local()
     try:
         await app.bot.send_message(chat_id, session_started_text(channel, mode, mtg, partial), parse_mode=HTML)
         while True:
+            if store.remaining(uid, "live") == 0:  # today's plan limit is used up
+                try:
+                    await account.send_limit(app.bot, uid, uid, "live")
+                except TelegramError:
+                    pass
+                await _notify(app.bot, uid, "🛑 LIVE SESSION STOPPED")
+                break
             try:
-                sent = await run_cycle(app, uid, chat_id, channel, mode, mtg, results)
+                sent = await run_cycle(app, uid, chat_id, channel, mode, mtg, results, pairs)
+                if sent:
+                    store.add_usage(uid, "live")
                 # partial: every result of the finished period together in one message
                 if partial and now_local() >= period_start + timedelta(minutes=partial):
                     now = now_local()
@@ -626,13 +739,16 @@ def future_window(start_hm: str, end_hm: str, now: datetime):
     return start, end
 
 
-async def generate_future_list(context, chat_id, start_hm, end_hm, mode, mtg=0):
+async def generate_future_list(context, chat_id, start_hm, end_hm, mode, mtg=0, pairs=None, uid=None):
     client = context.application.bot_data["market_client"]
+    left = store.remaining(uid, "future") if uid is not None else None
+    if left == 0:
+        return await account.send_limit(context.bot, chat_id, uid, "future")
+    limit = settings.future_max_signals if left is None else min(settings.future_max_signals, left)
     start, end = future_window(start_hm, end_hm, now_local())
-    pair_candles = await _fetch_deep(client, pairs_for_mode(mode), settings.future_candle_count)
+    pair_candles = await _fetch_deep(client, pairs_for_mode(mode, pairs), settings.future_candle_count)
     # heavy maths runs in a worker thread so live sessions keep running meanwhile
-    entries, stats = await asyncio.to_thread(pick_future_signals, pair_candles, start, end, None,
-                                             settings.future_max_signals, mtg)
+    entries, stats = await asyncio.to_thread(pick_future_signals, pair_candles, start, end, None, limit, mtg)
     checked = [f"🔬 MARKETS CHECKED : {stats['markets']}  •  PAYOUT {settings.min_payout:.0f}%+ : {stats['payout_ok']}",
                f"🕯 CANDLES ANALYZED : {stats['candles']}",
                f"🫯 MODE : {MTG_LABELS[mtg]}  •  MIN WIN RATE : {required_rate(mtg) * 100:.0f}%"]
@@ -640,6 +756,13 @@ async def generate_future_list(context, chat_id, start_hm, end_hm, mode, mtg=0):
         return await context.bot.send_message(
             chat_id, note(f"❌ NO SIGNAL PASSED THE STRICT BACK-TEST FOR {start_hm} - {end_hm}", *checked,
                           "🔁 TRY ANOTHER TIME OR A LONGER TIME RANGE"), parse_mode=HTML)
+    if uid is not None:
+        store.add_usage(uid, "future", len(entries))
+        after = store.remaining(uid, "future")
+        if after is not None:
+            checked.append(f"🎟 FUTURE SIGNALS LEFT TODAY : {after}")
+    if pairs:
+        checked.insert(0, _pairs_line(pairs_for_mode(mode, pairs)))
     avg = sum(e[3] for e in entries) * 100 / len(entries)
     rows = [(pair, when.astimezone(settings.tz).strftime("%H:%M"), side) for pair, when, side, _ in entries]
     await context.bot.send_message(
@@ -648,49 +771,55 @@ async def generate_future_list(context, chat_id, start_hm, end_hm, mode, mtg=0):
 
 
 # ------------------------------------------------------------------ checker
-async def run_checker(update, context, raw_text, mtg: int = 0):
-    """Check a pasted list with the chosen mode: NON MTG = entry candle only,
-    MTG 1 / MTG 2 = one / two extra candles after a loss."""
+async def run_checker(update, context, raw_text, mtg: int = 0, day_offset: int = 0):
+    """Check a pasted list with the chosen mode and date: NON MTG = entry candle only,
+    MTG 1 / MTG 2 = one / two extra candles after a loss. day_offset: 0 = today, 1 = yesterday."""
+    uid = update.effective_user.id
+    if store.remaining(uid, "checks") == 0:
+        return await account.send_limit(context.bot, update.effective_chat.id, uid, "checks")
     signals = parse_signals(raw_text)
     if not signals:
         return await update.message.reply_text(note("❌ NO VALID SIGNALS FOUND"), parse_mode=HTML)
     client = context.application.bot_data["market_client"]
+    day = now_local().date() - timedelta(days=day_offset)
     rows_cache = {}
 
     async def check(signal):
         try:
             if signal["pair"] not in rows_cache:
                 rows_cache[signal["pair"]] = await client.checker_rows(signal["pair"], 3000)
-            return evaluate_checker_signal(signal, rows_cache[signal["pair"]], mtg=mtg)
+            return evaluate_checker_signal(signal, rows_cache[signal["pair"]], mtg=mtg, day=day)
         except Exception:
             return {**signal, "status": "ERROR", "label": "ERROR"}
 
     results = [await check(s) for s in signals[:60]]
-    for n, text in enumerate(checker_messages(results, mtg)):
+    store.add_usage(uid, "checks")
+    label = f"{'YESTERDAY' if day_offset else 'TODAY'} ({day:%Y-%m-%d})"
+    for text in checker_messages(results, mtg, label):
         await update.message.reply_text(text, parse_mode=HTML)
 
 
-def checker_messages(results: list[dict], mtg: int = 0) -> list[str]:
+def checker_messages(results: list[dict], mtg: int = 0, day_label: str | None = None) -> list[str]:
+    """Result lines carry only an emoji: ✅ win, ✅¹ / ✅² win on MTG 1 / MTG 2, ❌ loss, ⏳ pending."""
     wins = sum(r["status"] == "WIN" for r in results)
     mtg_wins = sum(r["status"] == "MTG WIN" for r in results)
     losses = sum(r["status"] == "LOSS" for r in results)
+    pending = sum(r["status"] == "PENDING" for r in results)
     lines = []
     for r in results:
-        icon = {"WIN": "✅", "MTG WIN": "✅", "LOSS": "❌"}.get(r["status"], "⏳")
         side = "BUY" if r["prediction"] == "CALL" else "SELL"
-        lines.append(f"M1 {display_pair(r['pair'])}  {r.get('time') or '--:--'} {side} {icon} {r.get('label', r['status'])}")
+        lines.append(f"M1 {display_pair(r['pair'])}  {r.get('time') or '--:--'} {side} {result_icon(r['status'], r.get('label'))}")
     done = wins + mtg_wins + losses
     summary = [
-        f"🫯 MODE : {MTG_LABELS[mtg]}",
         f"📊 TOTAL : {len(results)}",
-        f"✅ WIN : {wins}" + (f"   •   ♻️ MTG WIN : {mtg_wins}" if mtg else "") + f"   •   ❌ LOSS : {losses}",
+        f"✅ : {wins}" + (f"   •   ✅¹ ✅² : {mtg_wins}" if mtg else "") + f"   •   ❌ : {losses}" + (f"   •   ⏳ : {pending}" if pending else ""),
         f"🎯 ACCURACY : {round((wins + mtg_wins) * 100 / done)}%" if done else "🎯 ACCURACY : N/A",
     ]
     chunks = [lines[i:i + 40] for i in range(0, len(lines), 40)]  # keeps every message under Telegram's limit
     out = []
     for n, chunk in enumerate(chunks):
         last = n == len(chunks) - 1
-        head = [f"📢 CHANNEL : {html.escape(settings.signal_channel)}", f"🫯 MODE : {MTG_LABELS[mtg]}"] if n == 0 else None
+        head = ([f"🗓 DATE : {day_label}"] if day_label else []) + [f"🫯 MODE : {MTG_LABELS[mtg]}"] if n == 0 else None
         out.append(card("TRADER SAIF CHECKER", head, chunk, summary if last else None,
                         footer=BRAND_FOOTER if last else None))
     return out

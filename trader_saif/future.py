@@ -8,7 +8,8 @@ and a NEWER part (validation). A minute-of-hour slot becomes a signal only when
   * it won often enough in BOTH parts (so it is not a one-off),
   * it beats pure chance by a clear statistical margin (z-score),
   * its candles are real candles (not flat / market closed),
-  * it does not trade against the current EMA 50 / EMA 200 trend.
+  * it does not trade against the current EMA 50 / EMA 200 trend,
+  * its newest 20% of candles still win at least as often as pure chance (the bias has not faded).
 
 MTG aware: the back-test settles every past trade exactly like the chosen mode does.
   NON MTG -> the entry candle must win.
@@ -96,6 +97,7 @@ def strong_slots(candles: list[dict], min_rate: float | None = None, min_samples
     cut = int(len(data) * 0.6)
     train, valid = slot_stats(data[:cut], mtg, lookup), slot_stats(data[cut:], mtg, lookup)
     trend = _trend(data)
+    recent = slot_stats(data[int(len(data) * 0.8):], mtg, lookup)  # newest 20%
     picked = {}
     for slot in range(60):
         tc, tp, n_train = train.get(slot, (0, 0, 0))
@@ -114,6 +116,10 @@ def strong_slots(candles: list[dict], min_rate: float | None = None, min_samples
                 continue
             if trend and (trend > 0) != (direction == "CALL"):
                 continue  # never against the trend
+            # the newest candles must still agree: a bias that has already faded is dropped
+            rc, rp, n_recent = recent.get(slot, (0, 0, 0))
+            if n_recent >= 5 and (rc if direction == "CALL" else rp) / n_recent < chance:
+                continue
             best = picked.get(slot)
             hit = {"direction": direction, "rate": min(r_train, r_valid, r_all), "samples": total, "z": z}
             if best is None or hit["z"] > best["z"]:

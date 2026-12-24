@@ -22,7 +22,10 @@ def display_pair(pair: str) -> str:
     return pair[:-4] + "-OTC" if pair.endswith("_otc") else pair
 
 
-def pairs_for_mode(mode: str) -> list[str]:
+def pairs_for_mode(mode: str, pairs=None) -> list[str]:
+    """`pairs`: the user's own selection (SELECT PAIRS option); it wins over the mode."""
+    if pairs:
+        return [p for p in PAIRS if p in set(pairs)]
     mode = (mode or "mixed").lower()
     if mode == "otc":
         return list(OTC_PAIRS)

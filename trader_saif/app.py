@@ -6,8 +6,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 
 from .config import settings
-from .handlers import (callback_router, checker_command, future_command, live_command, start, stop_command,
-                       text_router)
+from .handlers import (admin_command, callback_router, checker_command, future_command, live_command, myplan_command,
+                       plans_command, start, stop_command, text_router)
+from . import store
 from .history import init_db
 from .market_data import MarketDataClient
 
@@ -18,6 +19,7 @@ log = logging.getLogger(__name__)
 
 async def post_init(application: Application):
     init_db()
+    store.list_plans()  # creates the plan / user tables on first start
     application.bot_data["market_client"] = MarketDataClient()
 
 
@@ -41,6 +43,9 @@ def build_application(token: str) -> Application:
     app.add_handler(CommandHandler("future", future_command))
     app.add_handler(CommandHandler("checker", checker_command))
     app.add_handler(CommandHandler("stop", stop_command))
+    app.add_handler(CommandHandler("plans", plans_command))
+    app.add_handler(CommandHandler("myplan", myplan_command))
+    app.add_handler(CommandHandler("admin", admin_command))
     app.add_handler(CallbackQueryHandler(callback_router))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, text_router))
     app.add_error_handler(on_error)

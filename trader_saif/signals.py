@@ -9,7 +9,8 @@ from .markets import display_pair
 
 MTG_LABELS = {0: "NON MTG", 1: "MTG 1", 2: "MTG 2"}
 STEP_NAMES = ("MAIN", "MTG 1", "MTG 2")
-MODE_LABELS = {"otc": "OTC MARKET", "real": "REAL MARKET", "mixed": "OTC/REAL MARKET"}
+MODE_LABELS = {"otc": "OTC MARKET", "real": "REAL MARKET", "mixed": "OTC/REAL MARKET",
+               "custom": "SELECTED PAIRS"}
 LINE = "━━━━━━━━━━━━━━━━━━"
 
 # ---------- Bold serif font ----------
@@ -194,6 +195,21 @@ def settle(outcomes: list[str], mtg_mode: int) -> dict | None:
     return None
 
 
+_SUPER = {"1": "¹", "2": "²"}
+
+
+def result_icon(status: str, label: str | None = None) -> str:
+    """Emoji only: ✅ win, ✅¹ / ✅² win on MTG 1 / MTG 2, ❌ loss, ⏳ pending, ⚠️ no data."""
+    if status == "WIN":
+        return "✅"
+    if status == "MTG WIN":
+        step = next((ch for ch in (label or "") if ch in _SUPER), "1")
+        return "✅" + _SUPER[step]
+    if status == "LOSS":
+        return "❌"
+    return "⏳" if status == "PENDING" else "⚠️"
+
+
 # ---------- Live Session formats (HTML, bold + block quotes) ----------
 BRAND_FOOTER = "POWERED BY TRADER SAIF"
 
@@ -210,7 +226,6 @@ def format_prediction(channel: str, pair: str, mode: str, result: dict, entry_hm
     return card(
         "TRADER SAIF LIVE SIGNAL",
         [
-            f"📢 CHANNEL : {html.escape(channel)}",
             f"📊 MARKET : <code>{display_pair(pair)}</code>",
             "⌛️ TIMEFRAME : M1",
             f"🎯 ENTRY TIME : <code>{entry_hm}</code> (UTC+6)",
@@ -232,7 +247,6 @@ def format_result(channel: str, pair: str, direction: str, entry_hm: str, mtg_mo
     return card(
         "TRADER SAIF LIVE RESULT",
         [
-            f"📢 CHANNEL : {html.escape(channel)}",
             f"📊 MARKET : <code>{display_pair(pair)}</code>",
             f"🎯 ENTRY TIME : <code>{entry_hm}</code> (UTC+6)",
             _dir_line(direction),
@@ -262,13 +276,11 @@ def format_partial(channel: str, minutes: int, from_hm: str, to_hm: str, rows: l
     c = partial_counts(rows)
     lines = []
     for r in rows[-45:]:  # keep the message inside Telegram's size limit
-        icon = "✅" if r["status"] != "LOSS" else "❌"
         side = "BUY" if r["direction"] == "CALL" else "SELL"
-        lines.append(f"{icon} {display_pair(r['pair'])}  {r['time']} {side}  •  {r['label']}")
+        lines.append(f"{display_pair(r['pair'])}  {r['time']} {side} {result_icon(r['status'], r.get('label'))}")
     return card(
         "TRADER SAIF PARTIAL RESULT",
         [
-            f"📢 CHANNEL : {html.escape(channel)}",
             f"⏱ PARTIAL : {PARTIAL_LABELS.get(minutes, f'EVERY {minutes} MIN')}",
             f"🕒 TIME : <code>{from_hm}</code> - <code>{to_hm}</code> (UTC+6)",
             f"🫯 MODE : {MTG_LABELS.get(int(mtg_mode), 'NON MTG')}",
@@ -295,7 +307,6 @@ def format_future_signals(date_str: str, mode: str, entries: list[tuple[str, str
     return card(
         "TRADER SAIF FUTURE SIGNAL",
         [
-            f"📢 CHANNEL : {html.escape(settings.signal_channel)}",
             f"🗓️ DATE : {date_str} (UTC+6)",
             f"🫯 MODE : {MODE_LABELS.get((mode or 'mixed').lower(), 'OTC/REAL MARKET')}",
             "⌛️ TIMEFRAME : M1",

@@ -58,12 +58,14 @@ def parse_signals(text: str) -> list[dict]:
     return unique
 
 
-def evaluate_checker_signal(signal: dict, rows: list[dict], now: datetime | None = None, mtg: int = 0) -> dict:
+def evaluate_checker_signal(signal: dict, rows: list[dict], now: datetime | None = None, mtg: int = 0,
+                            day=None) -> dict:
     """Settle one signal with the chosen mode. Never guesses: a missing row is PENDING / NO DATA.
 
     NON MTG -> only the entry candle. MTG 1 -> entry candle, then the next one after a loss.
     MTG 2 -> up to two extra candles. Result keys: status (WIN / MTG WIN / LOSS / PENDING / NO DATA)
     and label (WIN / MTG 1 WIN / MTG 2 WIN / LOSS ...).
+    `day` (a date, UTC+6): the date the list belongs to. Without it the nearest matching time is used.
     """
     def out(status, label=None):
         return {**signal, "status": status, "label": label or status}
@@ -76,8 +78,10 @@ def evaluate_checker_signal(signal: dict, rows: list[dict], now: datetime | None
         clock = datetime.strptime(signal["time"], "%H:%M").time()
     except (ValueError, TypeError):
         return out("NO DATA")
-    target = datetime.combine(now.date(), clock, tzinfo=tz)
-    if target - now > timedelta(hours=12):
+    target = datetime.combine(day or now.date(), clock, tzinfo=tz)
+    if day is not None:
+        pass  # TODAY / YESTERDAY chosen by the user: that exact date is checked
+    elif target - now > timedelta(hours=12):
         target -= timedelta(days=1)
     elif now - target > timedelta(hours=12):
         target += timedelta(days=1)

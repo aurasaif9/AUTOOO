@@ -67,12 +67,12 @@ class Settings:
     # seconds a successful join check is remembered before the bot checks again
     verify_ttl: int = max(0, int(os.getenv("VERIFY_TTL_SECONDS", "600")))
     db_path: str = os.getenv("TS_DB_PATH", str(_ROOT / "results.db"))
-    # Signal channel shown in the welcome message, the menu button and the future signal list
-    signal_channel: str = os.getenv("SIGNAL_CHANNEL", "@TRADER_SAIF").strip()
+    # Support username shown in the welcome message and on the SUPPORT menu button
+    support: str = os.getenv("SUPPORT_USERNAME", "@TRADER_SAIF").strip()
 
     @property
-    def signal_channel_url(self) -> str | None:
-        name = self.signal_channel
+    def support_url(self) -> str | None:
+        name = self.support
         if name.lower().startswith(("http://", "https://")):
             return name
         if name.startswith("@") and len(name) > 1:

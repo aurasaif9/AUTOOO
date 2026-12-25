@@ -39,12 +39,6 @@ assert not market_data.has_later_candle(candles, start + timedelta(minutes=59))
 assert market_data.parse_candles({"success": True, "data": [{"time": "2026-12-21 21:55:00", "open": 1, "high": 1,
        "low": 1, "close": 1}]})[0]["time"] == datetime(2026, 12, 21, 15, 55, tzinfo=timezone.utc)
 
-# --- analysis
-res = signals.analyze(candles)
-assert res["direction"] in ("CALL", "PUT") and 50 <= res["confidence"] <= 92
-wins, total = signals.backtest(candles, 20)
-assert total == 20 and 0 <= wins <= total
-
 # --- result / MTG rules
 up, down, doji = {"open": 1, "close": 2}, {"open": 2, "close": 1}, {"open": 1, "close": 1}
 assert signals.candle_outcome("CALL", up) == "WIN" and signals.candle_outcome("CALL", down) == "LOSS"
@@ -77,6 +71,7 @@ import re  # noqa: E402
 plain = lambda t: re.sub(r"<[^>]+>", "", t)  # what a user sees / copies in Telegram
 assert "M1 USDBDT-OTC  13:55 BUY\nM1 EURUSD  13:58 SELL" in plain(future)
 assert "CHANNEL" not in future and "OTC/REAL MARKET" in future and "TOTAL SIGNALS : 2" in future
+res = {"direction": "CALL", "confidence": 84, "payout": 90}
 pred = signals.format_prediction("@channel", "EURUSD", "real", res, "21:57", 2)
 settled = signals.settle([L, W], 2)
 result = signals.format_result("@channel", "EURUSD", "CALL", "21:57", 2, settled)
@@ -268,8 +263,8 @@ print("Join gate tests passed.")
 
 # --- MTG back-test rules (Future Signal)
 assert future.chance_rate(0) == 0.5 and future.chance_rate(1) == 0.75 and future.chance_rate(2) == 0.875
-assert round(future.required_rate(0, 0.62), 3) == 0.62 and round(future.required_rate(1, 0.62), 3) == 0.81
-assert round(future.required_rate(2, 0.62), 3) == 0.905
+assert round(future.required_rate(0, 0.62), 3) == 0.62 and round(future.required_rate(1, 0.62), 4) == 0.8125
+assert round(future.required_rate(2, 0.62), 4) == 0.9062
 
 
 def _mtg_market(win_at):
@@ -312,18 +307,48 @@ assert "MTG : MTG 2" in _fm and checker.parse_signals(plain(_fm)) == [{"pair": "
 
 # --- live analysis: MTG aware walk-forward back-test and market ranking
 assert signals.chance_rate(0) == 0.5 and signals.chance_rate(2) == 0.875
-_w0, _n0 = signals.backtest(candles, 20, 0)
-_w1, _n1 = signals.backtest(candles, 20, 1)
-_w2, _n2 = signals.backtest(candles, 20, 2)
-assert _n0 == _n1 == _n2 == 20 and _w0 <= _w1 <= _w2  # more recovery candles can only add wins
-_flat = [dict(c, close=c["open"]) for c in candles]
-assert signals.analyze(_flat)["eligible"] is False  # a sleeping market (doji candles) is never traded
-_low = [dict(c, payout=70) for c in candles]
-assert handlers.rank_markets([("EURUSD", _low), ("GBPUSD", None)], 1) is None  # payout too low / no data
-_pick = handlers.rank_markets([("EURUSD", _low), ("USDBDT_otc", candles)], 2)
-if _pick:
-    assert _pick[0] == "USDBDT_otc" and 0 <= _pick[2]["bt_rate"] <= 1 and _pick[2]["bt_total"] > 0
-    assert "BACK-TEST :" in signals.format_prediction("@c", _pick[0], "otc", _pick[2], "21:57", 2)
+# the 80% rule (user's rule): NON MTG needs 80%, MTG modes never less than that
+assert future.required_rate(0) == 0.80 and future.required_rate(1) == 0.8125 and round(future.required_rate(2), 4) == 0.9062
+from trader_saif import strategy  # noqa: E402
+
+
+def _pattern_market(obey=1.0, n=3000, seed=11, payout=90):
+    """Random candles, but after 3 reds the next is green and after 3 greens the next is red (`obey` share)."""
+    rnd, out, price, cols = random.Random(seed), [], 100.0, []
+    for i in range(n):
+        up = rnd.random() < 0.5
+        if len(cols) >= 3 and cols[-1] == cols[-2] == cols[-3] and rnd.random() < obey:
+            up = not cols[-1]
+        if i >= n - 3:
+            up = False  # ends with 3 reds -> the reversal setup is firing right now
+        o = price
+        c = o + (0.02 if up else -0.02)
+        out.append({"time": _t0 + timedelta(minutes=i), "open": o, "close": c, "high": max(o, c) + 0.01,
+                    "low": min(o, c) - 0.01, "payout": payout})
+        price, cols = c, cols + [up]
+    return out
+
+
+_pm = _pattern_market()
+_sig, _ev = strategy.best_setup(_pm, 0)
+assert _sig and _sig["direction"] == "CALL" and _sig["confidence"] >= 80 and "3-CANDLE REVERSAL" in _sig["strategy"]
+assert _ev["tested"] >= 25 and _sig["bt_total"] >= 30
+# a strategy that wins only 70% of the time is NOT sent (below the 80% bar), a coin-flip market never
+assert strategy.best_setup(_pattern_market(0.4), 0)[0] is None
+assert all(strategy.best_setup(_pattern_market(0.0, seed=s), 0)[0] is None for s in range(5))
+assert strategy.best_setup(_pm[-500:], 0)[0] is None  # too little history to prove anything
+_asleep = _pm[:-10] + [dict(c, close=c["open"]) for c in _pm[-10:]]
+assert strategy.best_setup(_asleep, 0)[0] is None  # a sleeping market (doji candles) is never traded
+assert handlers.rank_markets([("EURUSD", _pattern_market(payout=70)), ("GBPUSD", None)], 0) is None  # payout too low / no data
+_pick = handlers.rank_markets([("EURUSD", _pattern_market(0.0)), ("USDBDT_otc", _pm)], 0)
+assert _pick and _pick[0] == "USDBDT_otc" and _pick[2]["direction"] == "CALL"
+_pt = signals.format_prediction("@c", _pick[0], "otc", _pick[2], "21:57", 0)
+assert "BACK-TEST :" in _pt and "STRATEGY : 3-CANDLE REVERSAL" in _pt
+_old, _fresh = _pm[:2990], _pm[2985:]
+assert market_data.merge_candles(_old, _fresh) == _pm and market_data.merge_candles(_pm[:2000], _pm[2500:]) is None
+_bar = handlers.Progress(None, 1, "MARKET ANALYSIS")
+_bar.set(3, 12, "LOADING EURUSD")
+assert "███▒▒▒▒▒▒▒▒▒" in _bar.text() and "25%" in _bar.text() and "LOADING EURUSD" in _bar.text()
 
 # --- checker with NON MTG / MTG 1 / MTG 2
 _now = datetime(2026, 12, 21, 22, 30, tzinfo=tz)

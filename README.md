@@ -55,10 +55,14 @@ MTG তে এমনিতেই বেশি জেতে (৭৫% / ৮৭.৫
 আগে মোড বেছে নিন, তারপর লিস্ট পেস্ট করুন। রেজাল্ট: `WIN`, `MTG 1 WIN`, `MTG 2 WIN`, `LOSS`
 (MTG ক্যান্ডেল এখনো বন্ধ না হলে `PENDING`, ডেটা না থাকলে `NO DATA`)।
 
-### ৪. Live Session analysis
-EMA 8/21, momentum, candle majority, support/resistance, **RSI 14**, **rejection wick** এবং
-ঘুমন্ত মার্কেট (বেশি doji) বাদ। প্রতিটি মার্কেটে একই analysis শেষ ৮০ ক্যান্ডেলে চালিয়ে বেছে নেওয়া
-MTG মোডে মিলিয়ে দেখা হয়; যেখানে সম্প্রতি ভালো করেছে সেটাই বাছাই হয় এবং সিগন্যালে `BACK-TEST` লাইন দেখায়।
+### ৪. Live Session analysis (v9 — 80% নিয়ম)
+Session শুরুতে ব্লক-বার animation দিয়ে প্রতিটি মার্কেটের **৩০০০ ক্যান্ডেল** নামানো হয়। তারপর ২৭টি
+strategy (RSI, Bollinger, Stochastic, CCI, MACD, EMA trend/cross/pullback, engulfing, pin bar, inside bar,
+3/4/5 ক্যান্ডেল reversal, support/resistance ইত্যাদি) পুরো history তে চালিয়ে বেছে নেওয়া MTG মোডে মেলানো হয়।
+সিগন্যাল যায় শুধু তখন, যখন একটি strategy এখন fire করছে **এবং** সেই মার্কেটে history র পুরোনো ও নতুন —
+দুই ভাগেই `MIN_WINRATE` (ডিফল্ট ৮০%) পাস করেছে। কোনোটি পাস না করলে সেই মিনিটে **কোনো সিগন্যাল যায় না**;
+`LIVE_IDLE_NOTICE_MINUTES` মিনিট পরপর বট জানায় যে সে এখনো স্ক্যান করছে। ঘুমন্ত মার্কেট (বেশি doji) বাদ।
+সিগন্যালে `STRATEGY` ও `BACK-TEST` লাইন দেখায়।
 
 > ⚠️ কোনো analysis ই পরের ১ মিনিটের ক্যান্ডেল নিশ্চিত বলতে পারে না। আসল ডেটায় পরীক্ষায় ফল
 > coin flip এর কাছাকাছি থাকে। MTG জেতার হার বাড়ায়, কিন্তু প্রতি ধাপে বাজির টাকাও বাড়ে।
@@ -130,7 +134,7 @@ MODE লাইন: OTC Only → `OTC MARKET`, Real → `REAL MARKET`, Mixed → 
 ## সেটিংস (.env)
 
 `BOT_TOKEN`, `SUPPORT_USERNAME`, `ADMIN_IDS` (কমা দিয়ে অ্যাডমিনের ইউজার আইডি — Admin Panel এর জন্য),
-`MIN_CONFIDENCE`, `MIN_PAYOUT`, `SCAN_SECOND`, `RESULT_DELAY_SECONDS`, `FUTURE_GAP_MINUTES` — `.env.example` দেখুন।
+`MIN_WINRATE`, `LIVE_CANDLE_COUNT`, `LIVE_MIN_SAMPLES`, `MIN_PAYOUT`, `SCAN_SECOND`, `RESULT_DELAY_SECONDS`, `FUTURE_GAP_MINUTES` — `.env.example` দেখুন।
 
 ## সতর্কতা
 
@@ -139,9 +143,9 @@ MODE লাইন: OTC Only → `OTC MARKET`, Real → `REAL MARKET`, Mixed → 
 ## Future Signal — strict deep back-test
 
 - প্রতিটি মার্কেটের ৩০০০ ক্যান্ডেল নামিয়ে বিশ্লেষণ করা হয়; শুধু `MIN_PAYOUT` (৮০%) বা তার বেশি পে-আউটের মার্কেট নেওয়া হয়।
-- ডেটা দুই ভাগে (পুরোনো + নতুন) টেস্ট হয়; একটি টাইম-স্লট দুই ভাগেই `FUTURE_MIN_WINRATE`% পাস করলে এবং EMA 50/200 ট্রেন্ডের বিপক্ষে না গেলে তবেই সিগন্যাল হয়।
+- ডেটা দুই ভাগে (পুরোনো + নতুন) টেস্ট হয়; একটি টাইম-স্লট দুই ভাগেই `MIN_WINRATE`% (ডিফল্ট ৮০) পাস করলে এবং EMA 50/200 ট্রেন্ডের বিপক্ষে না গেলে তবেই সিগন্যাল হয়।
 - প্রতি মিনিটে সিগন্যাল আসে না — দেওয়া সময়ের ভেতরে শুধু পাস করা কয়েকটি। কিছু পাস না করলে বট সেটাই জানায়।
-- সেটিংস: `FUTURE_CANDLE_COUNT`, `FUTURE_MIN_WINRATE`, `FUTURE_MIN_SAMPLES`, `FUTURE_MAX_SIGNALS`, `FUTURE_GAP_MINUTES`।
+- সেটিংস: `FUTURE_CANDLE_COUNT`, `MIN_WINRATE`, `FUTURE_MIN_SAMPLES`, `FUTURE_MAX_SIGNALS`, `FUTURE_GAP_MINUTES`।
 - ব্যাক-টেস্ট অতীতের হিসাব; ভবিষ্যতের ফলাফলের নিশ্চয়তা নয়।
 
 ## Live Session — Send Partial

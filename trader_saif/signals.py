@@ -61,89 +61,10 @@ def normalize_channel(text: str):
     return None
 
 
-# ---------- Analysis ----------
-def _ema(values, period):
-    alpha = 2 / (period + 1)
-    value = values[0]
-    for x in values[1:]:
-        value = alpha * x + (1 - alpha) * value
-    return value
-
-
-def _rsi(closes, period: int = 14) -> float:
-    seg = closes[-(period + 1):]
-    gain = sum(max(y - x, 0) for x, y in zip(seg, seg[1:]))
-    loss = sum(max(x - y, 0) for x, y in zip(seg, seg[1:]))
-    return 50.0 if gain + loss == 0 else 100 * gain / (gain + loss)
-
-
-def analyze(candles: list[dict]) -> dict:
-    """Rule-based analysis of the newest candles.
-
-    Votes: EMA 8/21 cross, 5-candle momentum, candle majority, support / resistance position,
-    RSI 14 extremes and a rejection wick on the last candle. Markets that are asleep
-    (many doji / flat candles - a doji is always a loss) are marked not eligible.
-    """
-    if len(candles) < 12:
-        raise ValueError("At least 12 candles are required to calculate a signal.")
-    closes = [x["close"] for x in candles]
-    last = candles[-1]
-    recent = candles[-6:]
-    bullish = sum(1 for c in recent if c["close"] > c["open"])
-    bearish = sum(1 for c in recent if c["close"] < c["open"])
-    recent_high = max(x["high"] for x in candles[-20:])
-    recent_low = min(x["low"] for x in candles[-20:])
-    pos = (closes[-1] - recent_low) / max(recent_high - recent_low, 1e-9)
-    rsi = _rsi(closes)
-    body = abs(last["close"] - last["open"])
-    upper = last["high"] - max(last["close"], last["open"])
-    lower = min(last["close"], last["open"]) - last["low"]
-
-    score = 1.0 if _ema(closes[-30:], 8) > _ema(closes[-50:], 21) else -1.0
-    momentum = closes[-1] - closes[-5]
-    score += 1 if momentum > 0 else -1 if momentum < 0 else 0
-    score += 1 if bullish > bearish else -1 if bearish > bullish else 0
-    score += 1 if pos <= 0.2 else -1 if pos >= 0.8 else 0
-    score += 1 if rsi < 30 else -1 if rsi > 70 else 0
-    if lower > 2 * body and lower > 1.5 * upper:
-        score += 0.5  # buyers rejected the low
-    elif upper > 2 * body and upper > 1.5 * lower:
-        score -= 0.5  # sellers rejected the high
-
-    window = candles[-20:]
-    sleepy = sum(1 for c in window if c["close"] == c["open"] or c["high"] <= c["low"])
-    quiet = sleepy >= 4  # 20%+ doji / flat candles: no real movement to trade
-    confidence = int(min(92, max(50, 50 + abs(score) * 7 + abs(bullish - bearish) * 1.5)))
-    direction = "CALL" if score > 0 else "PUT" if score < 0 else ("CALL" if momentum >= 0 else "PUT")
-    return {
-        "direction": direction,
-        "confidence": confidence,
-        "payout": last.get("payout"),
-        "setup_score": abs(score),
-        "rsi": round(rsi),
-        "quiet": quiet,
-        "eligible": confidence >= settings.min_confidence and abs(score) >= 1 and not quiet,
-    }
-
-
+# ---------- MTG maths ----------
 def chance_rate(mtg_mode: int = 0) -> float:
     """Win rate of a coin flip in this mode: 50% / 75% / 87.5%."""
     return 1 - 0.5 ** (max(0, min(2, int(mtg_mode or 0))) + 1)
-
-
-def backtest(candles: list[dict], lookback: int = 60, mtg_mode: int = 0) -> tuple[int, int]:
-    """Walk-forward test: predict candle i from candles[:i], then settle it like the chosen mode
-    (MAIN candle, then MTG 1 / MTG 2 candles after a loss). Returns (wins, trades)."""
-    steps = max(0, min(2, int(mtg_mode or 0))) + 1
-    wins = total = 0
-    for i in range(max(30, len(candles) - lookback - steps + 1), len(candles) - steps + 1):
-        try:
-            direction = analyze(candles[:i])["direction"]
-        except ValueError:
-            continue
-        total += 1
-        wins += any(candle_outcome(direction, candles[i + k]) == "WIN" for k in range(steps))
-    return wins, total
 
 
 # ---------- Live signal timing ----------
@@ -235,7 +156,8 @@ def format_prediction(channel: str, pair: str, mode: str, result: dict, entry_hm
             f"📈 CONFIDENCE : {result['confidence']}%",
             f"💰 PAYOUT : {_payout(result.get('payout'))}",
             f"🫯 MODE : {MTG_LABELS.get(int(mtg_mode), 'NON MTG')}",
-        ] + ([f"🧪 BACK-TEST : {result['bt_rate'] * 100:.0f}% ({result['bt_total']} TRADES)"]
+        ] + ([f"🧠 STRATEGY : {html.escape(result['strategy'])}"] if result.get("strategy") else [])
+          + ([f"🧪 BACK-TEST : {result['bt_rate'] * 100:.0f}% ({result['bt_total']} TRADES)"]
              if result.get("bt_total") else []),
     ) + "\n⚡️ <b>THIS SIGNAL PROVIDED BY TRADER SAIF BOT</b> ⚡️"
 

@@ -10,7 +10,7 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import ContextTypes
 
-from . import account, store
+from . import account, store, strategy
 from .chart import make_prediction_chart, make_result_chart
 from .checker import evaluate_checker_signal, parse_signals
 from .config import settings
@@ -18,9 +18,9 @@ from .future import pick_future_signals, required_rate
 from .history import claim_event
 from .keyboards import (day_keyboard, join_keyboard, market_mode_keyboard, mtg_keyboard, pairs_keyboard, partial_keyboard,
                         start_keyboard, stop_keyboard)
-from .market_data import MarketDataError, find_candle, has_later_candle, minute_floor, now_local
+from .market_data import MarketDataError, find_candle, has_later_candle, merge_candles, minute_floor, now_local
 from .markets import PAIRS, display_pair, pairs_for_mode
-from .signals import (BRAND_FOOTER, MODE_LABELS, MTG_LABELS, PARTIAL_LABELS, analyze, backtest, bold_serif, candle_outcome, card, chance_rate,
+from .signals import (BRAND_FOOTER, MODE_LABELS, MTG_LABELS, PARTIAL_LABELS, bold_serif, candle_outcome, card, chance_rate,
                       format_future_signals, format_partial, format_prediction, format_result, next_signal_times, normalize_channel, note,
                       result_icon, settle)
 
@@ -117,6 +117,74 @@ def session_started_text(channel, mode, mtg, partial=0) -> str:
         ],
         footer=BRAND_FOOTER, left="🚀", right="🚀",
     )
+
+
+class Progress:
+    """Animated block-bar message: it is edited while the markets are downloaded and analysed."""
+    WIDTH, FRAMES = 12, "◐◓◑◒"
+
+    def __init__(self, bot, chat_id, title: str, interval: float = 1.2):
+        self.bot, self.chat_id, self.title, self.interval = bot, chat_id, title, interval
+        self.done, self.total, self.label = 0, 1, "STARTING..."
+        self._msg = self._task = None
+        self._tick = 0
+
+    def set(self, done=None, total=None, label=None):
+        """Safe to call from a worker thread: it only stores numbers, the ticker draws them."""
+        if total is not None:
+            self.total = max(1, total)
+        if done is not None:
+            self.done = min(done, self.total)
+        if label is not None:
+            self.label = label
+
+    def step(self, label=None):
+        self.set(self.done + 1, label=label)
+
+    def text(self) -> str:
+        share = self.done / self.total
+        filled = int(round(share * self.WIDTH))
+        bar = "█" * filled + "▒" * (self.WIDTH - filled)
+        return note(f"{self.FRAMES[self._tick % len(self.FRAMES)]} {self.title}",
+                    f"<code>{bar}</code> {share * 100:.0f}%",
+                    f"🔎 {html.escape(self.label)}")
+
+    async def start(self):
+        try:
+            self._msg = await self.bot.send_message(self.chat_id, self.text(), parse_mode=HTML)
+        except Exception:  # a progress bar must never break the real work
+            self._msg = None
+        if getattr(self._msg, "message_id", None):
+            self._task = asyncio.create_task(self._run())
+        return self
+
+    async def _run(self):
+        last = None
+        while True:
+            await asyncio.sleep(self.interval)
+            self._tick += 1
+            text = self.text()
+            if text == last:
+                continue
+            last = text
+            try:
+                await self.bot.edit_message_text(text, chat_id=self.chat_id, message_id=self._msg.message_id,
+                                                 parse_mode=HTML)
+            except Exception:
+                pass
+
+    async def stop(self):
+        if self._task:
+            self._task.cancel()
+            try:
+                await self._task
+            except BaseException:
+                pass
+            try:
+                await self.bot.delete_message(self.chat_id, self._msg.message_id)
+            except Exception:
+                pass
+        self._task = None
 
 
 def _state(context, uid) -> dict:
@@ -494,7 +562,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text(
             note(f"🔬 DEEP BACK-TEST STARTED ({settings.future_candle_count} CANDLES PER MARKET)",
                  f"🫯 MODE : {MTG_LABELS[mtg]}",
-                 "⏳ THIS CAN TAKE A FEW MINUTES — PLEASE WAIT"), parse_mode=HTML)
+                 "⏳ PLEASE WAIT — EVERY MARKET IS BEING ANALYSED"), parse_mode=HTML)
         return await generate_future_list(context, chat_id, start_hm, end_hm, mode, mtg, pairs, uid)
 
     if data.startswith("cg:"):
@@ -536,36 +604,85 @@ async def _fetch_all(client, pairs, count):
 
 
 def rank_markets(fetched, mtg: int = 0):
-    """Pick the strongest eligible market for the chosen MTG mode -> (pair, candles, result) or None.
+    """Pick the strongest PROVEN setup for the chosen MTG mode -> (pair, candles, result) or None.
 
-    Every market is analysed live, then the same analysis is replayed over its recent candles and
-    settled like the chosen mode (NON MTG / MTG 1 / MTG 2). A market where the strategy has recently
-    done better than a coin flip in THAT mode is preferred over one where it has been failing.
+    Every market's full history is replayed with every strategy (see strategy.py). Only a strategy that
+    is firing right now and reached MIN_WINRATE on that market in both halves of its history can win.
+    No market with such a setup = no signal this minute.
     """
     best = None
-    chance = chance_rate(mtg)
     for pair, candles in fetched:
         if not candles:
             continue
-        try:
-            res = analyze(candles)
-        except ValueError:
+        payout = candles[-1].get("payout")
+        if payout is None or payout <= settings.min_payout:
             continue
-        payout = res.get("payout")
-        if payout is None or payout <= settings.min_payout or not res["eligible"]:
+        res, _ = strategy.best_setup(candles, mtg)
+        if not res:
             continue
-        wins, total = backtest(candles, settings.live_backtest_candles, mtg)
-        rate = wins / total if total else chance
-        res.update(bt_rate=rate, bt_total=total)
-        score = (res["confidence"] + (rate - chance) * 100, res["setup_score"], payout)
+        score = (res["edge"], res["setup_score"], res["bt_total"], payout)
         if best is None or score > best[0]:
             best = (score, pair, candles, res)
     return best[1:] if best else None
 
 
-async def scan_best_pair(client, pairs, mtg: int = 0):
-    fetched = await _fetch_all(client, pairs, settings.scan_candle_count)
+async def load_history(app, client, pairs, progress=None):
+    """Deep history (LIVE_CANDLE_COUNT candles) for every market, kept in memory between scans:
+    the first call downloads everything, later calls only add the newest candles."""
+    cache = app.bot_data.setdefault("deep_history", {})
+    sem = asyncio.Semaphore(6)
+
+    async def one(pair):
+        async with sem:
+            candles = None
+            try:
+                old = cache.get(pair)
+                if old:
+                    candles = merge_candles(old, await client.candles(pair, settings.scan_candle_count),
+                                            settings.live_candle_count)
+                if not candles:
+                    candles = await client.candles(pair, settings.live_candle_count,
+                                                   timeout=max(30.0, settings.api_timeout))
+                cache[pair] = candles
+            except Exception as exc:
+                log.warning("History failed for %s: %s", pair, exc)
+                candles = None  # never trade on stale candles
+            if progress:
+                progress.step(f"LOADING {display_pair(pair)}")
+            return pair, candles
+
+    return await asyncio.gather(*(one(p) for p in pairs))
+
+
+async def scan_best_pair(app, client, pairs, mtg: int = 0):
+    fetched = await load_history(app, client, pairs)
     return await asyncio.to_thread(rank_markets, fetched, mtg)
+
+
+async def warm_up(app, uid, mode, mtg, pairs=None):
+    """Session start: download the deep history once and show what the strategy test found."""
+    names = pairs_for_mode(mode, pairs)
+    bar = await Progress(app.bot, uid, "MARKET ANALYSIS").start()
+    bar.set(0, len(names) * 2)
+    try:
+        fetched = await load_history(app, app.bot_data["market_client"], names, bar)
+        tested = proven = trades = ready = 0
+        for pair, candles in fetched:
+            bar.step(f"TESTING STRATEGIES ON {display_pair(pair)}")
+            if not candles:
+                continue
+            ev = await asyncio.to_thread(strategy.evaluate, candles, mtg)
+            ready += 1
+            tested, proven, trades = tested + ev["tested"], proven + ev["proven"], trades + ev["trades"]
+    finally:
+        await bar.stop()
+    await _notify(app.bot, uid, "\n".join([
+        "🔬 MARKET ANALYSIS DONE",
+        f"📊 MARKETS : {ready}/{len(names)}  •  {settings.live_candle_count} CANDLES EACH",
+        f"🧠 STRATEGY TESTS : {tested}  •  PAST TRADES : {trades}",
+        f"✅ PASSED {required_rate(mtg) * 100:.0f}%+ ({MTG_LABELS[mtg]}) : {proven}",
+        "🎯 A SIGNAL IS SENT ONLY WHEN A PASSED STRATEGY FIRES",
+    ]))
 
 
 async def wait_for_outcome(client, pair, direction, candle_minute):
@@ -623,7 +740,7 @@ async def run_cycle(app, uid, chat_id, channel, mode, mtg, results: list | None 
     # scan a few seconds early, then send the signal exactly 30s before the entry minute (UTC+6)
     scan_at, send_at, entry = next_signal_times(now_local())
     await _sleep_until(scan_at)
-    best = await scan_best_pair(client, pairs_for_mode(mode, pairs), mtg)
+    best = await scan_best_pair(app, client, pairs_for_mode(mode, pairs), mtg)
     if not best:
         return False
     pair, candles, res = best
@@ -668,6 +785,11 @@ async def live_session_loop(app, uid, chat_id, channel, mode, mtg, partial=0, pa
     period_start = now_local()
     try:
         await app.bot.send_message(chat_id, session_started_text(channel, mode, mtg, partial), parse_mode=HTML)
+        try:
+            await warm_up(app, uid, mode, mtg, pairs)
+        except TelegramError as exc:
+            log.warning("Warm-up message failed: %s", exc)
+        idle = 0  # minutes in a row without a passing setup
         while True:
             if store.remaining(uid, "live") == 0:  # today's plan limit is used up
                 try:
@@ -698,7 +820,13 @@ async def live_session_loop(app, uid, chat_id, channel, mode, mtg, partial=0, pa
                 log.exception("Live session cycle failed")
                 sent = False
             if not sent:
+                idle += 1
+                if idle % settings.live_idle_notice == 0:
+                    await _notify(app.bot, uid, f"⏳ NO {required_rate(mtg) * 100:.0f}%+ SETUP IN THE LAST "
+                                                f"{settings.live_idle_notice} MIN\n🔎 STILL SCANNING EVERY MINUTE")
                 await _sleep_until(minute_floor(now_local()) + timedelta(minutes=1, seconds=1))
+            else:
+                idle = 0
     except asyncio.CancelledError:
         raise
     except (Forbidden, BadRequest) as exc:
@@ -710,18 +838,22 @@ async def live_session_loop(app, uid, chat_id, channel, mode, mtg, partial=0, pa
 
 
 # ------------------------------------------------------------------ future signal generator
-async def _fetch_deep(client, pairs, count):
+async def _fetch_deep(client, pairs, count, progress=None):
     """Big history download for the future back-test: few requests at a time, one retry each."""
     sem = asyncio.Semaphore(4)
 
     async def one(pair):
         async with sem:
+            candles = None
             for attempt in range(2):
                 try:
-                    return pair, await client.candles(pair, count, timeout=max(60.0, settings.api_timeout))
+                    candles = await client.candles(pair, count, timeout=max(60.0, settings.api_timeout))
+                    break
                 except Exception as exc:
                     log.warning("Deep history failed for %s (try %s): %s", pair, attempt + 1, exc)
-            return pair, None
+            if progress:
+                progress.step(f"LOADING {display_pair(pair)}")
+            return pair, candles
 
     return dict(await asyncio.gather(*(one(p) for p in pairs)))
 
@@ -746,16 +878,24 @@ async def generate_future_list(context, chat_id, start_hm, end_hm, mode, mtg=0, 
         return await account.send_limit(context.bot, chat_id, uid, "future")
     limit = settings.future_max_signals if left is None else min(settings.future_max_signals, left)
     start, end = future_window(start_hm, end_hm, now_local())
-    pair_candles = await _fetch_deep(client, pairs_for_mode(mode, pairs), settings.future_candle_count)
-    # heavy maths runs in a worker thread so live sessions keep running meanwhile
-    entries, stats = await asyncio.to_thread(pick_future_signals, pair_candles, start, end, None, limit, mtg)
+    names = pairs_for_mode(mode, pairs)
+    bar = await Progress(context.bot, chat_id, "MARKET ANALYSIS").start()
+    bar.set(0, len(names) * 2)
+    try:
+        pair_candles = await _fetch_deep(client, names, settings.future_candle_count, bar)
+        # heavy maths runs in a worker thread so live sessions keep running meanwhile
+        entries, stats = await asyncio.to_thread(
+            pick_future_signals, pair_candles, start, end, None, limit, mtg,
+            lambda pair: bar.step(f"BACK-TESTING {display_pair(pair)}"))
+    finally:
+        await bar.stop()
     checked = [f"🔬 MARKETS CHECKED : {stats['markets']}  •  PAYOUT {settings.min_payout:.0f}%+ : {stats['payout_ok']}",
                f"🕯 CANDLES ANALYZED : {stats['candles']}",
                f"🫯 MODE : {MTG_LABELS[mtg]}  •  MIN WIN RATE : {required_rate(mtg) * 100:.0f}%"]
     if not entries:
         return await context.bot.send_message(
-            chat_id, note(f"❌ NO SIGNAL PASSED THE STRICT BACK-TEST FOR {start_hm} - {end_hm}", *checked,
-                          "🔁 TRY ANOTHER TIME OR A LONGER TIME RANGE"), parse_mode=HTML)
+            chat_id, note(f"❌ NO TIME SLOT REACHED {required_rate(mtg) * 100:.0f}% FOR {start_hm} - {end_hm}", *checked,
+                          "🛡 NOTHING WEAKER IS SENT", "🔁 TRY ANOTHER TIME OR A LONGER TIME RANGE"), parse_mode=HTML)
     if uid is not None:
         store.add_usage(uid, "future", len(entries))
         after = store.remaining(uid, "future")

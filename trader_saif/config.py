@@ -44,7 +44,6 @@ class Settings:
     api_timeout: float = float(os.getenv("API_TIMEOUT", "15"))
     timeframe: str = "M1"
     scan_candle_count: int = int(os.getenv("SCAN_CANDLE_COUNT", "150"))
-    min_confidence: int = int(os.getenv("MIN_CONFIDENCE", "55"))
     min_payout: float = float(os.getenv("MIN_PAYOUT", "80"))
     utc_offset_hours: float = float(os.getenv("UTC_OFFSET_HOURS", "6"))
     # second of the minute at which the signal is SENT (30 = 30s before the entry minute)
@@ -55,12 +54,17 @@ class Settings:
     future_gap_minutes: int = max(1, int(os.getenv("FUTURE_GAP_MINUTES", "3")))
     # Future Signal deep back-test: candles per market, minimum win rate (%) and samples a time slot needs
     future_candle_count: int = min(3000, max(600, int(os.getenv("FUTURE_CANDLE_COUNT", "3000"))))
-    future_min_winrate: float = float(os.getenv("FUTURE_MIN_WINRATE", "62"))
+    # ONE bar for Live Session and Future Signal: the back-test win rate (%) a setup needs, NON MTG.
+    # Checked separately on the older and on the newer part of the history.
+    min_winrate: float = min(99.0, max(50.0, float(os.getenv("MIN_WINRATE", "80"))))
     future_min_samples: int = max(10, int(os.getenv("FUTURE_MIN_SAMPLES", "30")))
     future_max_signals: int = max(1, int(os.getenv("FUTURE_MAX_SIGNALS", "20")))
     future_min_zscore: float = float(os.getenv("FUTURE_MIN_ZSCORE", "2.0"))
-    # Live Session: candles used for the walk-forward back-test that ranks the markets (MTG aware)
-    live_backtest_candles: int = max(20, int(os.getenv("LIVE_BACKTEST_CANDLES", "80")))
+        # Live Session: candles of history every strategy is replayed on, and the past trades a strategy needs
+    live_candle_count: int = min(3000, max(600, int(os.getenv("LIVE_CANDLE_COUNT", "3000"))))
+    live_min_samples: int = max(10, int(os.getenv("LIVE_MIN_SAMPLES", "30")))
+    # minutes without any passing setup after which the user is told the bot is still scanning
+    live_idle_notice: int = max(1, int(os.getenv("LIVE_IDLE_NOTICE_MINUTES", "15")))
     # Channels a user must join before the menu opens (the bot must be an ADMIN of each one)
     required_channels: tuple = field(default_factory=lambda: _channels(
         os.getenv("REQUIRED_CHANNELS", "@Extreme_mod,@TRADING_BY_SAIF")))

@@ -41,9 +41,11 @@ def chance_rate(mtg: int = 0) -> float:
 
 
 def required_rate(mtg: int = 0, min_rate: float | None = None) -> float:
-    """FUTURE_MIN_WINRATE is the NON MTG bar; MTG modes keep the same distance from chance."""
-    base = settings.future_min_winrate / 100 if min_rate is None else min_rate
-    return 1 - (1 - base) * 0.5 ** _mtg(mtg)
+    """MIN_WINRATE (80%) is the bar. An MTG trade already wins 75% / 87.5% by pure chance, so there the
+    bar is never lower than a quarter of the way from chance to 100% (81.25% / 90.6%)."""
+    base = settings.min_winrate / 100 if min_rate is None else min_rate
+    chance = chance_rate(mtg)
+    return base if not _mtg(mtg) else max(base, chance + (1 - chance) * 0.25)
 
 
 def active_candles(candles: list[dict]) -> list[dict]:
@@ -108,7 +110,7 @@ def strong_slots(candles: list[dict], min_rate: float | None = None, min_samples
         for direction, wt, wv in (("CALL", tc, vc), ("PUT", tp, vp)):
             r_train, r_valid = wt / n_train, wv / n_valid
             r_all = (wt + wv) / total
-            if r_train < need or r_valid < need or r_all < need + 0.03 * 0.5 ** _mtg(mtg):
+            if r_train < need or r_valid < need or r_all < need:
                 continue
             # must beat a coin flip by a clear margin, not by luck of a small sample
             z = (r_all - chance) / (chance * (1 - chance) / total) ** 0.5
@@ -128,7 +130,7 @@ def strong_slots(candles: list[dict], min_rate: float | None = None, min_samples
 
 
 def pick_future_signals(pair_candles: dict, start, end, gap_minutes: int | None = None, limit: int = 20,
-                        mtg: int = 0):
+                        mtg: int = 0, on_pair=None):
     """pair_candles: pair -> candles (oldest first). start / end: aware datetimes (inclusive window).
 
     Returns (entries, stats). entries: (pair, datetime, "BUY" | "SELL", rate) sorted by time,
@@ -140,6 +142,8 @@ def pick_future_signals(pair_candles: dict, start, end, gap_minutes: int | None 
     stats = {"markets": 0, "payout_ok": 0, "candles": 0, "passed": 0}
     candidates = []
     for pair, candles in pair_candles.items():
+        if on_pair:
+            on_pair(pair)  # progress bar
         if not candles:
             continue
         stats["markets"] += 1

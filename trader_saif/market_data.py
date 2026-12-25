@@ -1,6 +1,6 @@
 """Candle / checker API client and time helpers (all session times are UTC+6)."""
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Any
 
 import httpx
@@ -76,6 +76,16 @@ def parse_candles(payload: Any) -> list[dict]:
     if not out:
         raise MarketDataError("No valid OHLC candle rows returned.")
     return out
+
+
+def merge_candles(old: list[dict], fresh: list[dict], keep: int = 3000) -> list[dict] | None:
+    """Append the newest candles to a cached history. None = they do not connect (a hole): reload."""
+    a = {c["time"]: c for c in old if c.get("time") is not None}
+    b = {c["time"]: c for c in fresh if c.get("time") is not None}
+    if not a or not b or min(b) > max(a) + timedelta(minutes=1):
+        return None
+    a.update(b)
+    return [a[k] for k in sorted(a)][-keep:]
 
 
 def find_candle(candles: list[dict], minute: datetime) -> dict | None:

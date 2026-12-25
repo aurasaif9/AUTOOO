@@ -8,8 +8,7 @@ and a NEWER part (validation). A minute-of-hour slot becomes a signal only when
   * it won often enough in BOTH parts (so it is not a one-off),
   * it beats pure chance by a clear statistical margin (z-score),
   * its candles are real candles (not flat / market closed),
-  * it does not trade against the current EMA 50 / EMA 200 trend,
-  * its newest 20% of candles still win at least as often as pure chance (the bias has not faded).
+  * it does not trade against the current EMA 50 / EMA 200 trend.
 
 MTG aware: the back-test settles every past trade exactly like the chosen mode does.
   NON MTG -> the entry candle must win.
@@ -41,11 +40,14 @@ def chance_rate(mtg: int = 0) -> float:
 
 
 def required_rate(mtg: int = 0, min_rate: float | None = None) -> float:
-    """MIN_WINRATE (80%) is the bar. An MTG trade already wins 75% / 87.5% by pure chance, so there the
-    bar is never lower than a quarter of the way from chance to 100% (81.25% / 90.6%)."""
-    base = settings.min_winrate / 100 if min_rate is None else min_rate
-    chance = chance_rate(mtg)
-    return base if not _mtg(mtg) else max(base, chance + (1 - chance) * 0.25)
+    """FUTURE_MIN_WINRATE is the NON MTG bar; MTG modes keep the same distance from chance."""
+    base = settings.future_min_winrate / 100 if min_rate is None else min_rate
+    return 1 - (1 - base) * 0.5 ** _mtg(mtg)
+
+
+def fallback_rate(mtg: int = 0) -> float:
+    """The floor for a BEST AVAILABLE signal: FALLBACK_MIN_WINRATE, moved up with the MTG mode."""
+    return 1 - (1 - settings.fallback_min_winrate / 100) * 0.5 ** _mtg(mtg)
 
 
 def active_candles(candles: list[dict]) -> list[dict]:
@@ -87,9 +89,10 @@ def slot_stats(candles: list[dict], mtg: int = 0, lookup: dict | None = None) ->
 
 
 def strong_slots(candles: list[dict], min_rate: float | None = None, min_samples: int | None = None,
-                 mtg: int = 0) -> dict:
+                 mtg: int = 0, need: float | None = None) -> dict:
     """slot -> {"direction", "rate", "samples"} for the slots that pass the strict two-part back-test."""
-    need = required_rate(mtg, min_rate)
+    strict = need is None  # the original rule; a given `need` is the BEST AVAILABLE floor
+    need = required_rate(mtg, min_rate) if strict else need
     chance = chance_rate(mtg)
     min_samples = settings.future_min_samples if min_samples is None else min_samples
     data = active_candles(candles)
@@ -99,7 +102,6 @@ def strong_slots(candles: list[dict], min_rate: float | None = None, min_samples
     cut = int(len(data) * 0.6)
     train, valid = slot_stats(data[:cut], mtg, lookup), slot_stats(data[cut:], mtg, lookup)
     trend = _trend(data)
-    recent = slot_stats(data[int(len(data) * 0.8):], mtg, lookup)  # newest 20%
     picked = {}
     for slot in range(60):
         tc, tp, n_train = train.get(slot, (0, 0, 0))
@@ -110,7 +112,7 @@ def strong_slots(candles: list[dict], min_rate: float | None = None, min_samples
         for direction, wt, wv in (("CALL", tc, vc), ("PUT", tp, vp)):
             r_train, r_valid = wt / n_train, wv / n_valid
             r_all = (wt + wv) / total
-            if r_train < need or r_valid < need or r_all < need:
+            if r_train < need or r_valid < need or r_all < need + (0.03 * 0.5 ** _mtg(mtg) if strict else 0):
                 continue
             # must beat a coin flip by a clear margin, not by luck of a small sample
             z = (r_all - chance) / (chance * (1 - chance) / total) ** 0.5
@@ -118,10 +120,6 @@ def strong_slots(candles: list[dict], min_rate: float | None = None, min_samples
                 continue
             if trend and (trend > 0) != (direction == "CALL"):
                 continue  # never against the trend
-            # the newest candles must still agree: a bias that has already faded is dropped
-            rc, rp, n_recent = recent.get(slot, (0, 0, 0))
-            if n_recent >= 5 and (rc if direction == "CALL" else rp) / n_recent < chance:
-                continue
             best = picked.get(slot)
             hit = {"direction": direction, "rate": min(r_train, r_valid, r_all), "samples": total, "z": z}
             if best is None or hit["z"] > best["z"]:
@@ -130,7 +128,7 @@ def strong_slots(candles: list[dict], min_rate: float | None = None, min_samples
 
 
 def pick_future_signals(pair_candles: dict, start, end, gap_minutes: int | None = None, limit: int = 20,
-                        mtg: int = 0, on_pair=None):
+                        mtg: int = 0, on_pair=None, need: float | None = None):
     """pair_candles: pair -> candles (oldest first). start / end: aware datetimes (inclusive window).
 
     Returns (entries, stats). entries: (pair, datetime, "BUY" | "SELL", rate) sorted by time,
@@ -152,7 +150,7 @@ def pick_future_signals(pair_candles: dict, start, end, gap_minutes: int | None 
             continue
         stats["payout_ok"] += 1
         stats["candles"] += len(candles)
-        slots = strong_slots(candles, mtg=mtg)
+        slots = strong_slots(candles, mtg=mtg, need=need)
         stats["passed"] += len(slots)
         cur = start
         while cur <= end:

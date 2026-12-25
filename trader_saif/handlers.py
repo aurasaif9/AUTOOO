@@ -10,17 +10,17 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import ContextTypes
 
-from . import account, store, strategy
+from . import account, store
 from .chart import make_prediction_chart, make_result_chart
 from .checker import evaluate_checker_signal, parse_signals
 from .config import settings
-from .future import pick_future_signals, required_rate
+from .future import fallback_rate, pick_future_signals, required_rate
 from .history import claim_event
 from .keyboards import (day_keyboard, join_keyboard, market_mode_keyboard, mtg_keyboard, pairs_keyboard, partial_keyboard,
                         start_keyboard, stop_keyboard)
-from .market_data import MarketDataError, find_candle, has_later_candle, merge_candles, minute_floor, now_local
+from .market_data import MarketDataError, find_candle, has_later_candle, minute_floor, now_local
 from .markets import PAIRS, display_pair, pairs_for_mode
-from .signals import (BRAND_FOOTER, MODE_LABELS, MTG_LABELS, PARTIAL_LABELS, bold_serif, candle_outcome, card, chance_rate,
+from .signals import (BRAND_FOOTER, MODE_LABELS, MTG_LABELS, PARTIAL_LABELS, analyze, backtest, bold_serif, candle_outcome, card, chance_rate,
                       format_future_signals, format_partial, format_prediction, format_result, next_signal_times, normalize_channel, note,
                       result_icon, settle)
 
@@ -604,84 +604,63 @@ async def _fetch_all(client, pairs, count):
 
 
 def rank_markets(fetched, mtg: int = 0):
-    """Pick the strongest PROVEN setup for the chosen MTG mode -> (pair, candles, result) or None.
+    """Pick the strongest eligible market for the chosen MTG mode -> (pair, candles, result) or None.
 
-    Every market's full history is replayed with every strategy (see strategy.py). Only a strategy that
-    is firing right now and reached MIN_WINRATE on that market in both halves of its history can win.
-    No market with such a setup = no signal this minute.
+    Every market is analysed live, then the same analysis is replayed over its recent candles and
+    settled like the chosen mode (NON MTG / MTG 1 / MTG 2). A market where the strategy has recently
+    done better than a coin flip in THAT mode is preferred over one where it has been failing.
     """
     best = None
+    chance = chance_rate(mtg)
     for pair, candles in fetched:
         if not candles:
             continue
-        payout = candles[-1].get("payout")
-        if payout is None or payout <= settings.min_payout:
+        try:
+            res = analyze(candles)
+        except ValueError:
             continue
-        res, _ = strategy.best_setup(candles, mtg)
-        if not res:
+        payout = res.get("payout")
+        if payout is None or payout <= settings.min_payout or not res["eligible"]:
             continue
-        score = (res["edge"], res["setup_score"], res["bt_total"], payout)
+        wins, total = backtest(candles, settings.live_backtest_candles, mtg)
+        rate = wins / total if total else chance
+        res.update(bt_rate=rate, bt_total=total)
+        score = (res["confidence"] + (rate - chance) * 100, res["setup_score"], payout)
         if best is None or score > best[0]:
             best = (score, pair, candles, res)
     return best[1:] if best else None
 
 
-async def load_history(app, client, pairs, progress=None):
-    """Deep history (LIVE_CANDLE_COUNT candles) for every market, kept in memory between scans:
-    the first call downloads everything, later calls only add the newest candles."""
-    cache = app.bot_data.setdefault("deep_history", {})
-    sem = asyncio.Semaphore(6)
-
-    async def one(pair):
-        async with sem:
-            candles = None
-            try:
-                old = cache.get(pair)
-                if old:
-                    candles = merge_candles(old, await client.candles(pair, settings.scan_candle_count),
-                                            settings.live_candle_count)
-                if not candles:
-                    candles = await client.candles(pair, settings.live_candle_count,
-                                                   timeout=max(30.0, settings.api_timeout))
-                cache[pair] = candles
-            except Exception as exc:
-                log.warning("History failed for %s: %s", pair, exc)
-                candles = None  # never trade on stale candles
-            if progress:
-                progress.step(f"LOADING {display_pair(pair)}")
-            return pair, candles
-
-    return await asyncio.gather(*(one(p) for p in pairs))
-
-
 async def scan_best_pair(app, client, pairs, mtg: int = 0):
-    fetched = await load_history(app, client, pairs)
+    fetched = await _fetch_all(client, pairs, settings.scan_candle_count)
     return await asyncio.to_thread(rank_markets, fetched, mtg)
 
 
 async def warm_up(app, uid, mode, mtg, pairs=None):
-    """Session start: download the deep history once and show what the strategy test found."""
+    """Session start: scan every market once with the block-bar animation and show what was found."""
     names = pairs_for_mode(mode, pairs)
+    client = app.bot_data["market_client"]
     bar = await Progress(app.bot, uid, "MARKET ANALYSIS").start()
-    bar.set(0, len(names) * 2)
+    bar.set(0, len(names))
+    ready = eligible = 0
     try:
-        fetched = await load_history(app, app.bot_data["market_client"], names, bar)
-        tested = proven = trades = ready = 0
-        for pair, candles in fetched:
-            bar.step(f"TESTING STRATEGIES ON {display_pair(pair)}")
-            if not candles:
+        for pair in names:
+            bar.step(f"ANALYZING {display_pair(pair)}")
+            try:
+                candles = await client.candles(pair, settings.scan_candle_count)
+                res = analyze(candles)
+            except Exception:
                 continue
-            ev = await asyncio.to_thread(strategy.evaluate, candles, mtg)
             ready += 1
-            tested, proven, trades = tested + ev["tested"], proven + ev["proven"], trades + ev["trades"]
+            payout = res.get("payout")
+            eligible += bool(res["eligible"] and payout is not None and payout > settings.min_payout)
     finally:
         await bar.stop()
     await _notify(app.bot, uid, "\n".join([
         "🔬 MARKET ANALYSIS DONE",
-        f"📊 MARKETS : {ready}/{len(names)}  •  {settings.live_candle_count} CANDLES EACH",
-        f"🧠 STRATEGY TESTS : {tested}  •  PAST TRADES : {trades}",
-        f"✅ PASSED {required_rate(mtg) * 100:.0f}%+ ({MTG_LABELS[mtg]}) : {proven}",
-        "🎯 A SIGNAL IS SENT ONLY WHEN A PASSED STRATEGY FIRES",
+        f"📊 MARKETS : {ready}/{len(names)}  •  {settings.scan_candle_count} CANDLES EACH",
+        f"✅ READY TO TRADE NOW ({MTG_LABELS[mtg]}) : {eligible}",
+        "🎯 THE STRONGEST MARKET IS PICKED EVERY MINUTE",
     ]))
 
 
@@ -822,7 +801,7 @@ async def live_session_loop(app, uid, chat_id, channel, mode, mtg, partial=0, pa
             if not sent:
                 idle += 1
                 if idle % settings.live_idle_notice == 0:
-                    await _notify(app.bot, uid, f"⏳ NO {required_rate(mtg) * 100:.0f}%+ SETUP IN THE LAST "
+                    await _notify(app.bot, uid, f"⏳ NO STRONG SETUP IN THE LAST "
                                                 f"{settings.live_idle_notice} MIN\n🔎 STILL SCANNING EVERY MINUTE")
                 await _sleep_until(minute_floor(now_local()) + timedelta(minutes=1, seconds=1))
             else:
@@ -887,6 +866,10 @@ async def generate_future_list(context, chat_id, start_hm, end_hm, mode, mtg=0, 
         entries, stats = await asyncio.to_thread(
             pick_future_signals, pair_candles, start, end, None, limit, mtg,
             lambda pair: bar.step(f"BACK-TESTING {display_pair(pair)}"))
+        best_only = not entries and settings.best_available
+        if best_only:  # nothing reached the bar: the strongest time slots that exist, marked as such
+            entries, stats = await asyncio.to_thread(
+                pick_future_signals, pair_candles, start, end, None, limit, mtg, None, fallback_rate(mtg))
     finally:
         await bar.stop()
     checked = [f"🔬 MARKETS CHECKED : {stats['markets']}  •  PAYOUT {settings.min_payout:.0f}%+ : {stats['payout_ok']}",
@@ -894,8 +877,8 @@ async def generate_future_list(context, chat_id, start_hm, end_hm, mode, mtg=0, 
                f"🫯 MODE : {MTG_LABELS[mtg]}  •  MIN WIN RATE : {required_rate(mtg) * 100:.0f}%"]
     if not entries:
         return await context.bot.send_message(
-            chat_id, note(f"❌ NO TIME SLOT REACHED {required_rate(mtg) * 100:.0f}% FOR {start_hm} - {end_hm}", *checked,
-                          "🛡 NOTHING WEAKER IS SENT", "🔁 TRY ANOTHER TIME OR A LONGER TIME RANGE"), parse_mode=HTML)
+            chat_id, note(f"❌ NO SIGNAL PASSED THE STRICT BACK-TEST FOR {start_hm} - {end_hm}", *checked,
+                          "🔁 TRY ANOTHER TIME OR A LONGER TIME RANGE"), parse_mode=HTML)
     if uid is not None:
         store.add_usage(uid, "future", len(entries))
         after = store.remaining(uid, "future")
@@ -907,7 +890,9 @@ async def generate_future_list(context, chat_id, start_hm, end_hm, mode, mtg=0, 
     rows = [(pair, when.astimezone(settings.tz).strftime("%H:%M"), side) for pair, when, side, _ in entries]
     await context.bot.send_message(
         chat_id, format_future_signals(start.strftime("%Y-%m-%d"), mode, rows,
-                                       checked + [f"📈 BACK-TEST WIN RATE : {avg:.0f}%"], mtg), parse_mode=HTML)
+                                       checked + [f"📈 BACK-TEST WIN RATE : {avg:.0f}%"]
+                                       + (["⚠️ NO SLOT PASSED THE STRICT BACK-TEST — BEST AVAILABLE LIST"]
+                                          if best_only else []), mtg), parse_mode=HTML)
 
 
 # ------------------------------------------------------------------ checker
